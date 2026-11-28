@@ -594,6 +594,9 @@ func (w *Workflow) callbacks(taskID string) codex.Callbacks {
 		OnUserInput: func(request codex.UserInputRequest) {
 			w.conversationStreams.publish(taskID, ConversationUpdate{Type: "user_input_requested", UserInput: &request})
 		},
+		OnUserInputResolved: func(requestID string) {
+			w.conversationStreams.publish(taskID, ConversationUpdate{Type: "user_input_resolved", RequestID: requestID})
+		},
 		OnTurnStarted: func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			if err := w.repo.SetStatus(ctx, taskID, "running"); err != nil {

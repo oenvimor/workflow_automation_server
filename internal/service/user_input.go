@@ -13,11 +13,11 @@ func (h *conversationHub) pendingInput(taskID, requestID string) *codex.UserInpu
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	state := h.tasks[taskID]
-	if state == nil || state.pendingUserInput == nil || state.pendingUserInput.RequestID != requestID {
+	if state == nil || len(state.pendingUserInputs) == 0 || state.pendingUserInputs[0].RequestID != requestID {
 		return nil
 	}
-	request := *state.pendingUserInput
-	request.Questions = append([]codex.UserInputQuestion(nil), state.pendingUserInput.Questions...)
+	request := *state.pendingUserInputs[0]
+	request.Questions = append([]codex.UserInputQuestion(nil), state.pendingUserInputs[0].Questions...)
 	return &request
 }
 
@@ -67,6 +67,6 @@ func (w *Workflow) AnswerUserInput(ctx context.Context, taskID, requestID string
 	if err := codex.AnswerUserInput(task.CodexThreadID, requestID, clean); err != nil {
 		return err
 	}
-	w.conversationStreams.publish(taskID, ConversationUpdate{Type: "user_input_answered"})
+	w.conversationStreams.publish(taskID, ConversationUpdate{Type: "user_input_answered", RequestID: requestID})
 	return nil
 }

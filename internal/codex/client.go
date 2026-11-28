@@ -37,14 +37,15 @@ type TurnResult struct {
 	Error   string
 }
 type Callbacks struct {
-	OnExited        func()
-	OnRestarting    func(bool)
-	OnStep          func(Step)
-	OnUserInput     func(UserInputRequest)
-	OnEvent         func(Event)
-	OnTurnStarted   func()
-	OnMessageDelta  func(string)
-	OnTurnCompleted func(TurnResult)
+	OnExited            func()
+	OnRestarting        func(bool)
+	OnStep              func(Step)
+	OnUserInput         func(UserInputRequest)
+	OnUserInputResolved func(string)
+	OnEvent             func(Event)
+	OnTurnStarted       func()
+	OnMessageDelta      func(string)
+	OnTurnCompleted     func(TurnResult)
 }
 
 type UserInputOption struct {
@@ -61,6 +62,7 @@ type UserInputQuestion struct {
 }
 
 type UserInputRequest struct {
+	Kind      string              `json:"kind,omitempty"`
 	RequestID string              `json:"requestId"`
 	ThreadID  string              `json:"threadId"`
 	TurnID    string              `json:"turnId"`
@@ -111,7 +113,7 @@ type process struct {
 	lastCompletedTurnID string
 	closing             bool
 	lastEventSummary    string
-	pendingUserInput    map[string]json.RawMessage
+	pendingUserInput    map[string]response
 }
 
 var registry = struct {
@@ -422,19 +424,19 @@ func AnswerUserInput(threadID, requestID string, answers map[string][]string) er
 	default:
 	}
 	p.mu.Lock()
-	id, ok := p.pendingUserInput[requestID]
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	request, ok := p.pendingUserInput[requestID]
 	if !ok {
 		return errors.New("这个问题已失效，请等待 Codex 继续或重新发送消息")
 	}
-	formatted := make(map[string]map[string][]string, len(answers))
-	for questionID, values := range answers {
-		formatted[questionID] = map[string][]string{"answers": values}
+	result, err := serverRequestResult(request, answers)
+	if err != nil {
+		return err
 	}
 	body, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
-		"id":      json.RawMessage(id),
-		"result":  map[string]any{"answers": formatted},
+		"id":      request.ID,
+		"result":  result,
 	})
 	if err != nil {
 		return err
@@ -442,9 +444,7 @@ func AnswerUserInput(threadID, requestID string, answers map[string][]string) er
 	if err := p.write(body); err != nil {
 		return err
 	}
-	p.mu.Lock()
 	delete(p.pendingUserInput, requestID)
-	p.mu.Unlock()
 	return nil
 }
 
@@ -581,7 +581,7 @@ func newProcess() (*process, error) {
 		cmd:              cmd,
 		input:            in,
 		waiters:          map[string]chan response{},
-		pendingUserInput: map[string]json.RawMessage{},
+		pendingUserInput: map[string]response{},
 		done:             make(chan struct{}),
 		notifications:    make(chan response, 128),
 	}
@@ -674,18 +674,14 @@ func (p *process) read(out io.Reader) {
 }
 
 func (p *process) handleServerRequest(msg response) {
-	if msg.Method != "item/tool/requestUserInput" {
-		p.respondServerError(msg.ID, -32601, "unsupported app-server request")
-		return
-	}
-	var params struct {
-		ThreadID  string              `json:"threadId"`
-		TurnID    string              `json:"turnId"`
-		ItemID    string              `json:"itemId"`
-		Questions []UserInputQuestion `json:"questions"`
-	}
-	if err := json.Unmarshal(msg.Params, &params); err != nil || params.ThreadID == "" || len(params.Questions) == 0 {
-		p.respondServerError(msg.ID, -32602, "invalid user input request")
+	request, err := decodeServerRequest(msg)
+	if err != nil {
+		code := -32602
+		if errors.Is(err, errUnsupportedServerRequest) {
+			code = -32601
+		}
+		log.Printf("codex app-server: server_request_rejected method=%s code=%d", msg.Method, code)
+		p.respondServerError(msg.ID, code, err.Error())
 		return
 	}
 	requestID := jsonRPCIDKey(msg.ID)
@@ -694,20 +690,17 @@ func (p *process) handleServerRequest(msg response) {
 		return
 	}
 	p.mu.Lock()
-	p.pendingUserInput[requestID] = append(json.RawMessage(nil), msg.ID...)
 	callback := p.callbacks.OnUserInput
+	if callback != nil {
+		p.pendingUserInput[requestID] = msg
+	}
 	p.mu.Unlock()
 	if callback == nil {
 		p.respondServerError(msg.ID, -32603, "user input is not available")
 		return
 	}
-	callback(UserInputRequest{
-		RequestID: requestID,
-		ThreadID:  params.ThreadID,
-		TurnID:    params.TurnID,
-		ItemID:    params.ItemID,
-		Questions: params.Questions,
-	})
+	request.RequestID = requestID
+	callback(request)
 }
 
 func jsonRPCIDKey(id json.RawMessage) string {
@@ -730,6 +723,23 @@ func (p *process) respondServerError(id json.RawMessage, code int, message strin
 }
 
 func (p *process) handleNotification(msg response) {
+	if msg.Method == "serverRequest/resolved" {
+		var params struct {
+			RequestID json.RawMessage `json:"requestId"`
+		}
+		if json.Unmarshal(msg.Params, &params) == nil && len(params.RequestID) > 0 {
+			id := jsonRPCIDKey(params.RequestID)
+			p.mu.Lock()
+			_, pending := p.pendingUserInput[id]
+			delete(p.pendingUserInput, id)
+			callback := p.callbacks.OnUserInputResolved
+			p.mu.Unlock()
+			if pending && callback != nil {
+				callback(id)
+			}
+		}
+		return
+	}
 	startedTurnID := ""
 	if msg.Method == "turn/started" {
 		var params struct {
@@ -923,7 +933,7 @@ func (p *process) write(body []byte) error {
 	return err
 }
 func (p *process) turn(threadID, prompt string, options TurnOptions) error {
-	params := map[string]any{"threadId": threadID, "input": []any{map[string]any{"type": "text", "text": prompt}}}
+	params := map[string]any{"threadId": threadID, "approvalPolicy": "on-request", "approvalsReviewer": "user", "input": []any{map[string]any{"type": "text", "text": prompt}}}
 	if options.ServiceTier != "" {
 		params["serviceTier"] = options.ServiceTier
 	}

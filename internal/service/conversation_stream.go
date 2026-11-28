@@ -8,6 +8,7 @@ import (
 
 // ConversationUpdate carries one assistant turn update to an open workbench session.
 type ConversationUpdate struct {
+	RequestID  string                  `json:"-"`
 	Restarting bool                    `json:"restarting"`
 	Steps      []codex.Step            `json:"steps,omitempty"`
 	Step       *codex.Step             `json:"step,omitempty"`
@@ -31,7 +32,7 @@ type conversationState struct {
 	planContinuationSent bool
 	currentText          strings.Builder
 	lastComplete         string
-	pendingUserInput     *codex.UserInputRequest
+	pendingUserInputs    []*codex.UserInputRequest
 	subscribers          map[chan ConversationUpdate]struct{}
 }
 
@@ -48,16 +49,37 @@ func (h *conversationHub) publish(taskID string, update ConversationUpdate) {
 	state := h.state(taskID)
 	switch update.Type {
 	case "user_input_requested":
-		state.pendingUserInput = update.UserInput
-	case "user_input_answered":
-		state.pendingUserInput = nil
-		state.planTurnPending = true
-		state.planContinuationSent = false
+		state.pendingUserInputs = append(state.pendingUserInputs, update.UserInput)
+		if len(state.pendingUserInputs) > 1 {
+			return
+		}
+	case "user_input_answered", "user_input_resolved":
+		for i, request := range state.pendingUserInputs {
+			if request.RequestID != update.RequestID {
+				continue
+			}
+			state.pendingUserInputs = append(state.pendingUserInputs[:i], state.pendingUserInputs[i+1:]...)
+			if i != 0 {
+				return
+			}
+			if update.Type == "user_input_answered" && request.Kind == "" {
+				state.planTurnPending = true
+				state.planContinuationSent = false
+			}
+			update = ConversationUpdate{Type: "user_input_answered"}
+			if len(state.pendingUserInputs) > 0 {
+				update = ConversationUpdate{Type: "user_input_requested", UserInput: state.pendingUserInputs[0]}
+			}
+			break
+		}
+		if update.RequestID != "" {
+			return
+		}
 	case "process_exited":
 		state.active = false
 		state.restarting = false
 		state.lastComplete = state.currentText.String()
-		state.pendingUserInput = nil
+		state.pendingUserInputs = nil
 	case "restarting":
 		state.restarting = update.Restarting
 	case "turn_started":
@@ -91,7 +113,7 @@ func (h *conversationHub) publish(taskID string, update ConversationUpdate) {
 		}
 	case "turn_completed":
 		state.active = false
-		state.pendingUserInput = nil
+		state.pendingUserInputs = nil
 		state.lastComplete = update.Text
 		if state.lastComplete == "" {
 			state.lastComplete = state.currentText.String()
@@ -159,9 +181,8 @@ func (h *conversationHub) subscribe(taskID string) ([]ConversationUpdate, <-chan
 			Steps:      append([]codex.Step(nil), state.steps...),
 		})
 	}
-	if state.pendingUserInput != nil {
-		copy := *state.pendingUserInput
-		copy.Questions = append([]codex.UserInputQuestion(nil), state.pendingUserInput.Questions...)
+	if len(state.pendingUserInputs) > 0 {
+		copy := *state.pendingUserInputs[0]
 		replay = append(replay, ConversationUpdate{Type: "user_input_requested", UserInput: &copy})
 	}
 	h.mu.Unlock()
