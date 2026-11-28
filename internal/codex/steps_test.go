@@ -31,6 +31,7 @@ func TestStepFromItem(t *testing.T) {
 		{"file changes", `{"id":"f","type":"fileChange","changes":[{"path":"app.go"}]}`, "修改文件：app.go", "completed", true, true},
 		{"private reasoning excluded", `{"id":"r","type":"reasoning","text":"private"}`, "", "", true, false},
 		{"final answer excluded", `{"id":"a","type":"agentMessage","phase":"final_answer","text":"done"}`, "", "", true, false},
+		{"commentary message excluded", `{"id":"a","type":"agentMessage","phase":"commentary","text":"done"}`, "", "", true, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

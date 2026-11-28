@@ -17,8 +17,6 @@ func stepFromItem(raw json.RawMessage, completed bool) (Step, bool) {
 	var item struct {
 		ID      string `json:"id"`
 		Type    string `json:"type"`
-		Text    string `json:"text"`
-		Phase   string `json:"phase"`
 		Command string `json:"command"`
 		Tool    string `json:"tool"`
 		Server  string `json:"server"`
@@ -56,11 +54,6 @@ func stepFromItem(raw json.RawMessage, completed bool) (Step, bool) {
 		step.Label = "调用工具：" + strings.Trim(item.Server+"/"+item.Tool, "/")
 	case "webSearch":
 		step.Label = "搜索：" + item.Query
-	case "agentMessage":
-		if item.Phase != "commentary" || !completed {
-			return Step{}, false
-		}
-		step.Label = item.Text
 	default:
 		return Step{}, false
 	}

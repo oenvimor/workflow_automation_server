@@ -199,6 +199,22 @@ func (c *Workflow) Models(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"list": models})
 }
+func (c *Workflow) AccountUsage(w http.ResponseWriter, r *http.Request) {
+	usage, err := codex.ReadAccountUsage()
+	if err != nil {
+		writeError(w, 502, "codex_unavailable", err.Error())
+		return
+	}
+	writeJSON(w, 200, usage)
+}
+func (c *Workflow) AccountRateLimits(w http.ResponseWriter, r *http.Request) {
+	limits, err := codex.ReadAccountRateLimits()
+	if err != nil {
+		writeError(w, 502, "codex_unavailable", err.Error())
+		return
+	}
+	writeJSON(w, 200, limits)
+}
 func (c *Workflow) Approval(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		domain.ApprovalAction

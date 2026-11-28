@@ -559,7 +559,7 @@ func newProcess() (*process, error) {
 		return nil, fmt.Errorf("找不到 Codex 可执行文件 %q", bin)
 	}
 	log.Printf("codex app-server: stage=resolve_binary complete path=%q", path)
-	cmd := exec.Command(path, "app-server", "--stdio")
+	cmd := exec.Command(path, "--enable", "default_mode_request_user_input", "app-server", "--stdio")
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		log.Printf("codex app-server: stage=stdin_pipe failed err=%v", err)
@@ -932,7 +932,7 @@ func (p *process) turn(threadID, prompt string, options TurnOptions) error {
 	p.activePhase = phase
 	p.mu.Unlock()
 	mode := "default"
-	if phase == "plan" {
+	if phase == "plan" || phase == "development_plan" {
 		mode = "plan"
 	}
 	settings := map[string]any{"model": options.Model}
@@ -941,7 +941,7 @@ func (p *process) turn(threadID, prompt string, options TurnOptions) error {
 	}
 	params["collaborationMode"] = map[string]any{"mode": mode, "settings": settings}
 	switch phase {
-	case "plan":
+	case "plan", "development_plan":
 		params["sandboxPolicy"] = map[string]any{"type": "readOnly"}
 	case "development", "fix", "dev_review":
 		params["sandboxPolicy"] = map[string]any{"type": "workspaceWrite"}

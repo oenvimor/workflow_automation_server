@@ -8,7 +8,10 @@ import (
 )
 
 const workflowMarker = "WORKFLOW_EVENT:"
-const planQAPhase = "plan_qa"
+const (
+	planQAPhase          = "plan_qa"
+	developmentPlanPhase = "development_plan"
+)
 
 type workflowEvent struct {
 	Type      string        `json:"type"`
@@ -58,8 +61,10 @@ func workflowPrompt(phase, userText string) string {
 		instruction = `Phase: plan. Read and discuss only; do not edit files. Explore repository, requirements and constraints. When important information is missing, ask the user with the native request_user_input tool instead of only writing questions in prose. Ask a small number of focused questions, give each 2-5 clear options with concise descriptions, and enable a free-form answer when appropriate. Group related questions into one request. After the user answers, normally complete the analysis and produce a full proposed plan for approval; do not stop at a summary, partial analysis, or a promise to investigate later. Use explicit assumptions for details that can safely be decided during implementation, and ask another question only when a missing fact would materially change the plan and cannot be handled as an assumption. Do not show the user's selected answers as a separate assistant-authored transcript message. When the plan is ready, first write the complete proposed plan in your visible final response, including findings, recommended approach, key steps, tradeoffs and risks. Only after that, emit a final WORKFLOW_EVENT line with a concise summary. Never emit plan_ready with only a status sentence or event marker and no visible plan.`
 	case planQAPhase:
 		instruction = "Phase: plan_qa. Answer the user directly in ordinary conversation. Stay read-only. Use the existing conversation as context. Do not submit a plan for approval, ask through the native plan question tool, or emit a WORKFLOW_EVENT marker in this mode."
+	case developmentPlanPhase:
+		instruction = `Phase: development_plan. The approved work remains in development. Discuss the current implementation boundaries in read-only Plan mode. Inspect the repository when helpful, clarify unresolved requirements, and use native request_user_input for focused questions. Do not edit files, submit another approval request, or emit a WORKFLOW_EVENT. Development resumes when the user sends a message in Default mode.`
 	case "development":
-		instruction = `Phase: development. Implement the user-approved plan, run necessary checks, and stop before commit/push/deploy. When implementation is complete emit {"type":"development_complete","summary":"...","changes":[{"file":"...","summary":"..."}]}.`
+		instruction = `Phase: development. Start implementing the user-approved plan immediately and run necessary checks. Use the native request_user_input tool for specific missing facts or decisions that block implementation and cannot be resolved from the repository or approved plan. Ask focused questions and continue implementing after the user answers without requesting approval again. Use reasonable assumptions for reversible decisions and proceed with independent work when possible. Stop before commit/push/deploy. When implementation is complete emit {"type":"development_complete","summary":"...","changes":[{"file":"...","summary":"..."}]}.`
 	case "code_review":
 		instruction = `Phase: code_review. Review current changes for bugs, security, compatibility, performance and business risks; do not edit files. Emit {"type":"review_complete","summary":"...","checks":["..."],"risks":[{"id":"stable-id","category":"bug|business_risk|performance|compatibility|security|other","title":"...","location":"file:line","impact":"...","suggestion":"..."}]}. Use an empty risks array when none are found.`
 	case "fix":

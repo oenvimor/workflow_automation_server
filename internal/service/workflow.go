@@ -281,11 +281,13 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 	if options.Mode != "" && options.Mode != "plan" && options.Mode != "default" {
 		return errors.New("工作模式仅支持 Plan 或默认问答")
 	}
-	if options.Mode == "plan" && !inPlan {
-		return errors.New("Plan 模式只能在 Plan 讨论阶段使用")
+	if options.Mode == "plan" && !inPlan && phase != "development" {
+		return errors.New("Plan 模式只可在 Plan 讨论和开发阶段使用")
 	}
 	if inPlan && options.Mode == "default" {
 		phase = planQAPhase
+	} else if phase == "development" && options.Mode == "plan" {
+		phase = developmentPlanPhase
 	}
 	waitingApproval := task.Status == "waiting_approval" || task.Approval != nil
 	if waitingApproval && phase != planQAPhase {
@@ -297,7 +299,7 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 	if task.CodexThreadID == "" {
 		return errors.New("任务没有可继续的 Codex 会话")
 	}
-	if phase != "plan" && phase != planQAPhase && phase != "development" && phase != "dev_review" {
+	if phase != "plan" && phase != planQAPhase && phase != "development" && phase != developmentPlanPhase && phase != "dev_review" {
 		return errors.New("当前阶段不接受普通消息；可在方案讨论、开发和开发结果审核阶段发送引导")
 	}
 	if phase == "plan" {
@@ -393,8 +395,13 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			if err = w.repo.CompleteApproval(ctx, approval.ID, id, "approved", action.Comment, "development", "running"); err != nil {
 				return err
 			}
-			prompt := workflowPrompt("development", "已审核通过的方案如下，请严格按此实现：\n"+fmt.Sprint(result["summary"]))
-			return codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options)
+			prompt := workflowPrompt("development", "已审核通过的方案如下，请立即开始实现。遇到无法自行确认且阻塞开发的问题时，通过结构化问答向用户获取信息，收到回答后继续实施：\n"+fmt.Sprint(result["summary"]))
+			if err = codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options); err != nil {
+				_ = w.repo.SetStatus(ctx, id, "codex_error")
+				_ = w.repo.AppendEvent(ctx, id, "error", "方案已通过，启动 Codex 开发回合失败，可发送消息继续")
+				return err
+			}
+			return nil
 		case "request_changes":
 			if action.Comment == "" {
 				return errors.New("请填写方案修改意见")
@@ -697,11 +704,20 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			return
 		}
 		_ = w.repo.SetStatus(ctx, taskID, "codex_error")
-		_ = w.repo.AppendEvent(ctx, taskID, "error", "Codex 本轮执行未正常完成")
+		message := "Codex 本轮执行未正常完成"
+		detail := strings.ToLower(turn.Error)
+		if strings.Contains(detail, "usage limit") || strings.Contains(detail, "usage_limit_reached") {
+			message = "已达到用量上限"
+		}
+		_ = w.repo.AppendEvent(ctx, taskID, "error", message)
 		return
 	}
 	if turn.Phase == planQAPhase {
 		w.conversationStreams.clearPlanTurn(taskID)
+		_ = w.repo.SetStatus(ctx, taskID, "waiting_user")
+		return
+	}
+	if turn.Phase == developmentPlanPhase {
 		_ = w.repo.SetStatus(ctx, taskID, "waiting_user")
 		return
 	}
@@ -728,6 +744,11 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 				return
 			}
 			_ = w.repo.SetStatus(ctx, taskID, "waiting_user")
+			return
+		}
+		if task.Phase == "development" {
+			_ = w.repo.SetStatus(ctx, taskID, "waiting_user")
+			_ = w.repo.AppendEvent(ctx, taskID, "system", "开发尚未完成，可在会话中补充信息并继续")
 			return
 		}
 		_ = w.repo.SetStatus(ctx, taskID, "needs_review")

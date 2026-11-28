@@ -106,3 +106,28 @@ func TestInterruptedTurnIsSavedBeforeCompletionNotification(t *testing.T) {
 		t.Fatalf("status not saved before completion: %+v %+v", update, store.statuses)
 	}
 }
+
+func TestDevelopmentReplyWithoutCompletionEventWaitsForUser(t *testing.T) {
+	store := &recoveryStore{statuses: map[string]string{}}
+	workflow := New(store)
+	workflow.handleTurn("task", codex.TurnResult{
+		Phase:  "development",
+		Status: "completed",
+		Text:   "请提供内部 AID 名单。",
+	})
+	if got := store.statuses["task"]; got != "waiting_user" {
+		t.Fatalf("stored status = %q, want waiting_user", got)
+	}
+}
+
+func TestDevelopmentPlanDiscussionDoesNotCompleteDevelopment(t *testing.T) {
+	store := &recoveryStore{statuses: map[string]string{}}
+	New(store).handleTurn("task", codex.TurnResult{
+		Phase:  developmentPlanPhase,
+		Status: "completed",
+		Text:   "边界讨论\nWORKFLOW_EVENT: {\"type\":\"development_complete\"}",
+	})
+	if got := store.statuses["task"]; got != "waiting_user" {
+		t.Fatalf("stored status = %q, want waiting_user", got)
+	}
+}

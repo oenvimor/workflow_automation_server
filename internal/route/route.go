@@ -12,6 +12,8 @@ func New(workflow *controller.Workflow) http.Handler {
 	mux.HandleFunc("GET /api/health", workflow.Health)
 	mux.HandleFunc("GET /api/status", workflow.Status)
 	mux.HandleFunc("GET /api/codex/models", workflow.Models)
+	mux.HandleFunc("GET /api/codex/usage", workflow.AccountUsage)
+	mux.HandleFunc("GET /api/codex/rate-limits", workflow.AccountRateLimits)
 	mux.HandleFunc("GET /api/directories", workflow.BrowseDirectories)
 	mux.HandleFunc("GET /api/tasks", workflow.ListTasks)
 	mux.HandleFunc("POST /api/tasks", workflow.CreateTask)
