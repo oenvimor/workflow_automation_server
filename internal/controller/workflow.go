@@ -191,6 +191,14 @@ func (c *Workflow) Stop(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 202, map[string]bool{"accepted": true})
 }
 
+func (c *Workflow) ReleaseSessionLock(w http.ResponseWriter, r *http.Request) {
+	if err := c.service.ReleaseSessionLock(r.Context(), r.PathValue("id")); err != nil {
+		writeError(w, 409, "codex_lock_release_error", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"released": true})
+}
+
 func (c *Workflow) Models(w http.ResponseWriter, r *http.Request) {
 	models, err := codex.Models()
 	if err != nil {

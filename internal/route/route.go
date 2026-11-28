@@ -23,6 +23,7 @@ func New(workflow *controller.Workflow) http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/messages", workflow.SendMessage)
 	mux.HandleFunc("POST /api/tasks/{id}/user-input", workflow.AnswerUserInput)
 	mux.HandleFunc("POST /api/tasks/{id}/stop", workflow.Stop)
+	mux.HandleFunc("POST /api/tasks/{id}/release-session-lock", workflow.ReleaseSessionLock)
 	mux.HandleFunc("POST /api/tasks/{id}/approvals", workflow.Approval)
 	mux.HandleFunc("POST /api/tasks/{id}/archive", workflow.ArchiveTask)
 	mux.HandleFunc("DELETE /api/tasks/{id}/archive", workflow.RestoreTask)

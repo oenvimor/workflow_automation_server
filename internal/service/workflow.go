@@ -209,6 +209,20 @@ func (w *Workflow) Stop(ctx context.Context, id string) error {
 	return codex.Cancel(task.CodexThreadID)
 }
 
+func (w *Workflow) ReleaseSessionLock(ctx context.Context, id string) error {
+	task, err := w.repo.GetTask(ctx, id)
+	if err != nil {
+		return err
+	}
+	if task.CodexThreadID == "" {
+		return errors.New("任务没有关联的 Codex 会话")
+	}
+	if codex.IsActive(task.CodexThreadID) {
+		return errors.New("Codex 正在执行，暂时不能释放会话写入锁")
+	}
+	return codex.ReleaseThread(task.CodexThreadID)
+}
+
 func (w *Workflow) Conversation(ctx context.Context, id string) ([]codex.Message, error) {
 	task, err := w.repo.GetTask(ctx, id)
 	if err != nil {

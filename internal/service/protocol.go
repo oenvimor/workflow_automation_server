@@ -76,5 +76,6 @@ func workflowPrompt(phase, userText string) string {
 	default:
 		instruction = `Continue the current discussion. Do not infer or bypass a human workflow gate.`
 	}
-	return base + "\n" + instruction + "\nUser request or context:\n" + userText
+	database := "For requested Talkin account ID lookups by TID, use talkin_mysql.lookup_account_by_tid directly with the requested connection and TID. For other read-only database requests, inspect the schema as needed and run the actual query within the same turn. Use the filters the user supplied and report the real rows or specific error."
+	return base + "\n" + instruction + "\n" + database + "\nUser request or context:\n" + userText
 }

@@ -536,6 +536,29 @@ func Read(ctx context.Context, threadID string) ([]Message, error) {
 	return messages, nil
 }
 
+// ReleaseThread closes this workbench's idle writer for the given Codex thread.
+func ReleaseThread(threadID string) error {
+	registry.Lock()
+	p := registry.threads[threadID]
+	if p != nil {
+		select {
+		case <-p.done:
+			delete(registry.threads, threadID)
+			p = nil
+		default:
+		}
+	}
+	registry.Unlock()
+	if p == nil {
+		return errors.New("当前工作台没有持有此会话的写入锁")
+	}
+	if p.currentTurnID() != "" {
+		return errors.New("Codex 正在执行，暂时不能释放会话写入锁")
+	}
+	CloseThread(threadID)
+	return nil
+}
+
 // CloseAll terminates app-server subprocesses during workbench shutdown.
 func CloseAll() {
 	registry.Lock()
