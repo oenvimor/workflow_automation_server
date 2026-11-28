@@ -1,0 +1,1030 @@
+package codex
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+type response struct {
+	ID     json.RawMessage `json:"id"`
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+}
+
+type Event struct {
+	Summary string
+}
+type TurnResult struct {
+	Phase   string
+	Text    string
+	Summary string
+	Status  string
+	Error   string
+}
+type Callbacks struct {
+	OnExited        func()
+	OnRestarting    func(bool)
+	OnStep          func(Step)
+	OnUserInput     func(UserInputRequest)
+	OnEvent         func(Event)
+	OnTurnStarted   func()
+	OnMessageDelta  func(string)
+	OnTurnCompleted func(TurnResult)
+}
+
+type UserInputOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description"`
+}
+
+type UserInputQuestion struct {
+	ID       string            `json:"id"`
+	Header   string            `json:"header"`
+	Question string            `json:"question"`
+	Options  []UserInputOption `json:"options"`
+	IsOther  bool              `json:"isOther"`
+}
+
+type UserInputRequest struct {
+	RequestID string              `json:"requestId"`
+	ThreadID  string              `json:"threadId"`
+	TurnID    string              `json:"turnId"`
+	ItemID    string              `json:"itemId"`
+	Questions []UserInputQuestion `json:"questions"`
+}
+
+type TurnOptions struct {
+	Mode            string `json:"mode,omitempty"`
+	Model           string `json:"model"`
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+	ServiceTier     string `json:"serviceTier,omitempty"`
+}
+type Message struct {
+	Role  string `json:"role"`
+	Text  string `json:"text"`
+	Steps []Step `json:"steps,omitempty"`
+}
+
+func sortModelsByVersion(models []map[string]any) {
+	modelName := func(model map[string]any) string {
+		if value, ok := model["model"].(string); ok && value != "" {
+			return value
+		}
+		value, _ := model["id"].(string)
+		return value
+	}
+	sort.SliceStable(models, func(i, j int) bool {
+		return strings.ToLower(modelName(models[i])) > strings.ToLower(modelName(models[j]))
+	})
+}
+
+type process struct {
+	cmd                 *exec.Cmd
+	input               io.WriteCloser
+	mu                  sync.Mutex
+	writeMu             sync.Mutex
+	sendMu              sync.Mutex
+	waiters             map[string]chan response
+	seq                 int
+	done                chan struct{}
+	notifications       chan response
+	callbacks           Callbacks
+	turnOptions         TurnOptions
+	activeTurnID        string
+	activePhase         string
+	streamItemID        string
+	lastCompletedTurnID string
+	closing             bool
+	lastEventSummary    string
+	pendingUserInput    map[string]json.RawMessage
+}
+
+var registry = struct {
+	sync.Mutex
+	threads map[string]*process
+}{
+	threads: map[string]*process{},
+}
+
+var modelCache struct {
+	sync.RWMutex
+	models []map[string]any
+	err    error
+}
+
+// Start creates a local app-server thread. The caller persists its ID before sending a turn.
+func Start(cwd string, callbacks Callbacks) (string, error) {
+	log.Printf("codex start: stage=create_process cwd=%q", cwd)
+	p, err := newProcess()
+	if err != nil {
+		return "", err
+	}
+	p.setCallbacks(callbacks)
+	log.Printf("codex start: stage=select_model pid=%d", p.cmd.Process.Pid)
+	model, err := p.defaultModel()
+	if err != nil {
+		p.close()
+		return "", fmt.Errorf("获取 Codex 默认模型失败：%w", err)
+	}
+	p.turnOptions.Model = model
+	log.Printf("codex start: stage=select_model complete model=%q", model)
+	log.Printf("codex start: stage=create_thread model=%q", model)
+	raw, err := p.request("thread/start", map[string]any{"cwd": cwd, "approvalPolicy": "on-request", "sandbox": "read-only", "model": model})
+	if err != nil {
+		log.Printf("codex start: stage=create_thread failed model=%q err=%v", model, err)
+		p.close()
+		return "", err
+	}
+	var result struct {
+		Thread struct {
+			ID string `json:"id"`
+		} `json:"thread"`
+	}
+	if err = json.Unmarshal(raw, &result); err != nil || result.Thread.ID == "" {
+		log.Printf("codex start: stage=create_thread failed reason=thread_id_missing decode_err=%v", err)
+		p.close()
+		return "", errors.New("app-server 未返回 thread id")
+	}
+	threadID := result.Thread.ID
+	registry.Lock()
+	registry.threads[threadID] = p
+	registry.Unlock()
+	log.Printf("codex start: stage=create_thread complete thread_id=%s pid=%d", threadID, p.cmd.Process.Pid)
+	return threadID, nil
+}
+
+func (p *process) defaultModel() (string, error) {
+	log.Printf("codex app-server: request=model/list pid=%d", p.cmd.Process.Pid)
+	raw, err := p.request("model/list", map[string]any{"limit": 100})
+	if err != nil {
+		log.Printf("codex app-server: request=model/list failed pid=%d err=%v", p.cmd.Process.Pid, err)
+		return "", err
+	}
+	var result struct {
+		Data []struct {
+			Model     string `json:"model"`
+			ID        string `json:"id"`
+			IsDefault bool   `json:"isDefault"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return "", err
+	}
+	log.Printf("codex app-server: response=model/list models=%d", len(result.Data))
+	for _, model := range result.Data {
+		if model.IsDefault {
+			if model.Model != "" {
+				return model.Model, nil
+			}
+			return model.ID, nil
+		}
+	}
+	if len(result.Data) > 0 {
+		if result.Data[0].Model != "" {
+			return result.Data[0].Model, nil
+		}
+		return result.Data[0].ID, nil
+	}
+	return "", errors.New("Codex 未返回可用模型")
+}
+
+// LoadModels fetches the model list once during service startup and keeps it in memory.
+func LoadModels() error {
+	models, err := fetchModels()
+	modelCache.Lock()
+	defer modelCache.Unlock()
+	modelCache.models, modelCache.err = models, err
+	return err
+}
+
+// Models returns the in-memory model list populated at startup.
+func Models() ([]map[string]any, error) {
+	modelCache.RLock()
+	defer modelCache.RUnlock()
+	if modelCache.models == nil {
+		if modelCache.err != nil {
+			return nil, modelCache.err
+		}
+		return nil, errors.New("Codex 模型列表尚未初始化")
+	}
+	return modelCache.models, nil
+}
+
+func ValidateReasoningEffort(model, effort string) error {
+	if model == "" || effort == "" {
+		return nil
+	}
+	models, err := Models()
+	if err != nil {
+		return nil
+	}
+	for _, entry := range models {
+		if entry["model"] != model && entry["id"] != model {
+			continue
+		}
+		efforts, ok := entry["supportedReasoningEfforts"].([]any)
+		if !ok {
+			return nil
+		}
+		for _, option := range efforts {
+			if value, ok := option.(map[string]any); ok && value["reasoningEffort"] == effort {
+				return nil
+			}
+		}
+		return fmt.Errorf("模型 %s 不支持推理强度 %s", model, effort)
+	}
+	return nil
+}
+
+func fetchModels() ([]map[string]any, error) {
+	p, err := newProcess()
+	if err != nil {
+		return nil, err
+	}
+	defer p.close()
+	var result struct {
+		Data       []map[string]any `json:"data"`
+		NextCursor *string          `json:"nextCursor"`
+	}
+	models := make([]map[string]any, 0)
+	var cursor *string
+	for {
+		params := map[string]any{"limit": 100}
+		if cursor != nil {
+			params["cursor"] = *cursor
+		}
+		raw, requestErr := p.request("model/list", params)
+		if requestErr != nil {
+			return nil, requestErr
+		}
+		result = struct {
+			Data       []map[string]any `json:"data"`
+			NextCursor *string          `json:"nextCursor"`
+		}{}
+		if err := json.Unmarshal(raw, &result); err != nil {
+			return nil, err
+		}
+		models = append(models, result.Data...)
+		if result.NextCursor == nil || *result.NextCursor == "" {
+			break
+		}
+		cursor = result.NextCursor
+	}
+	sortModelsByVersion(models)
+	return models, nil
+}
+
+func CloseThread(threadID string) {
+	registry.Lock()
+	p := registry.threads[threadID]
+	delete(registry.threads, threadID)
+	registry.Unlock()
+	if p != nil {
+		p.close()
+	}
+}
+
+// Send continues an existing thread, resuming it from app-server history after restart.
+func Send(threadID, prompt string, callbacks Callbacks) error {
+	return SendWithOptions(threadID, prompt, callbacks, TurnOptions{})
+}
+
+func SendWithOptions(threadID, prompt string, callbacks Callbacks, options TurnOptions) error {
+	registry.Lock()
+	p := registry.threads[threadID]
+	registry.Unlock()
+	if p != nil {
+		select {
+		case <-p.done:
+			p = nil
+		default:
+		}
+	}
+	if p == nil {
+		var err error
+		if callbacks.OnRestarting != nil {
+			callbacks.OnRestarting(true)
+			defer callbacks.OnRestarting(false)
+		}
+		p, err = newProcess()
+		if err != nil {
+			return err
+		}
+		p.turnOptions.Model, err = p.defaultModel()
+		if err != nil {
+			p.close()
+			return fmt.Errorf("获取 Codex 默认模型失败：%w", err)
+		}
+		if _, err = p.request("thread/resume", map[string]any{"threadId": threadID}); err != nil {
+			p.close()
+			return fmt.Errorf("恢复 Codex 会话失败：%w", err)
+		}
+		registry.Lock()
+		registry.threads[threadID] = p
+		registry.Unlock()
+	}
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	p.mu.Lock()
+	turnID, activePhase := p.activeTurnID, p.activePhase
+	if turnID != "" && promptPhase(prompt) != activePhase {
+		p.mu.Unlock()
+		return errors.New("请等待当前 Codex 回合结束，再使用新的工作模式")
+	}
+	p.callbacks = callbacks
+	p.mu.Unlock()
+	next := p.turnOptions
+	if options.Model != "" && options.Model != next.Model {
+		next.Model = options.Model
+		next.ReasoningEffort = ""
+	}
+	if options.ReasoningEffort != "" {
+		next.ReasoningEffort = options.ReasoningEffort
+	}
+	if options.ServiceTier != "" {
+		next.ServiceTier = options.ServiceTier
+	}
+	if turnID != "" {
+		if err := p.steer(threadID, turnID, prompt); err == nil {
+			p.turnOptions = next
+			return nil
+		} else if p.currentTurnID() == turnID {
+			return err
+		}
+	}
+	if err := p.turn(threadID, prompt, next); err != nil {
+		return err
+	}
+	p.turnOptions = next
+	return nil
+}
+
+// Cancel stops the active Codex turn for a local thread.
+func IsActive(threadID string) bool {
+	registry.Lock()
+	p := registry.threads[threadID]
+	registry.Unlock()
+	if p == nil {
+		return false
+	}
+	select {
+	case <-p.done:
+		return false
+	default:
+	}
+	return p.currentTurnID() != ""
+}
+
+// Cancel stops the active Codex turn for a local thread.
+func Cancel(threadID string) error {
+	registry.Lock()
+	p := registry.threads[threadID]
+	registry.Unlock()
+	if p == nil {
+		return errors.New("当前没有可终止的 Codex 会话")
+	}
+	turnID := p.currentTurnID()
+	if turnID == "" {
+		return errors.New("当前没有正在执行的 Codex 回合")
+	}
+	_, err := p.request("turn/interrupt", map[string]string{"threadId": threadID, "turnId": turnID})
+	if err != nil {
+		return fmt.Errorf("终止 Codex 执行失败：%w", err)
+	}
+	return nil
+}
+
+func AnswerUserInput(threadID, requestID string, answers map[string][]string) error {
+	registry.Lock()
+	p := registry.threads[threadID]
+	registry.Unlock()
+	if p == nil {
+		return errors.New("Codex 会话已断开，请重新发送消息")
+	}
+	select {
+	case <-p.done:
+		return errors.New("Codex 会话已断开，请重新发送消息")
+	default:
+	}
+	p.mu.Lock()
+	id, ok := p.pendingUserInput[requestID]
+	p.mu.Unlock()
+	if !ok {
+		return errors.New("这个问题已失效，请等待 Codex 继续或重新发送消息")
+	}
+	formatted := make(map[string]map[string][]string, len(answers))
+	for questionID, values := range answers {
+		formatted[questionID] = map[string][]string{"answers": values}
+	}
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      json.RawMessage(id),
+		"result":  map[string]any{"answers": formatted},
+	})
+	if err != nil {
+		return err
+	}
+	if err := p.write(body); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	delete(p.pendingUserInput, requestID)
+	p.mu.Unlock()
+	return nil
+}
+
+// Read retrieves conversation content from Codex by its persisted thread ID. It never writes the content locally.
+func Read(ctx context.Context, threadID string) ([]Message, error) {
+	registry.Lock()
+	p := registry.threads[threadID]
+	registry.Unlock()
+	if p != nil {
+		select {
+		case <-p.done:
+			p = nil
+		default:
+		}
+	}
+	owned := false
+	if p == nil {
+		var err error
+		p, err = newProcess()
+		if err != nil {
+			return nil, err
+		}
+		owned = true
+	}
+	if owned {
+		defer p.close()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	raw, err := p.requestContext(ctx, "thread/read", map[string]any{"threadId": threadID, "includeTurns": true})
+	if err != nil {
+		return nil, fmt.Errorf("读取 Codex 会话失败：%w", err)
+	}
+	var result struct {
+		Thread struct {
+			Turns []struct {
+				Items  []json.RawMessage `json:"items"`
+				Status string            `json:"status"`
+			} `json:"turns"`
+		} `json:"thread"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return nil, fmt.Errorf("解析 Codex 会话失败：%w", err)
+	}
+	messages := []Message{}
+	for _, turn := range result.Thread.Turns {
+		var steps []Step
+		var visibleParts []string
+		for _, rawItem := range turn.Items {
+			if step, ok := stepFromItem(rawItem, turn.Status != "inProgress"); ok {
+				steps = append(steps, step)
+			}
+			var item struct {
+				Type    string `json:"type"`
+				Text    string `json:"text"`
+				Phase   string `json:"phase"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+			if json.Unmarshal(rawItem, &item) != nil {
+				continue
+			}
+			if item.Type == "userMessage" {
+				text := ""
+				for _, part := range item.Content {
+					if part.Type == "text" {
+						text += part.Text
+					}
+				}
+				if text != "" {
+					messages = append(messages, Message{Role: "user", Text: text})
+				}
+			}
+			if (item.Type == "agentMessage" || item.Type == "plan") && item.Text != "" {
+				visibleParts = append(visibleParts, item.Text)
+			}
+		}
+		visibleText := strings.Join(visibleParts, "\n\n")
+		if visibleText != "" || len(steps) > 0 {
+			messages = append(messages, Message{Role: "codex", Text: visibleText, Steps: steps})
+		}
+
+		if turn.Status == "interrupted" {
+			messages = append(messages, Message{Role: "codex", Text: "用户已终止"})
+		}
+	}
+	return messages, nil
+}
+
+// CloseAll terminates app-server subprocesses during workbench shutdown.
+func CloseAll() {
+	registry.Lock()
+	all := registry.threads
+	registry.threads = map[string]*process{}
+	registry.Unlock()
+	for _, p := range all {
+		p.close()
+	}
+}
+
+func newProcess() (*process, error) {
+	bin := os.Getenv("CODEX_BIN")
+	if bin == "" {
+		bin = "codex"
+	}
+	log.Printf("codex app-server: stage=resolve_binary configured=%q", bin)
+	path, err := exec.LookPath(bin)
+	if err != nil {
+		log.Printf("codex app-server: stage=resolve_binary failed configured=%q err=%v", bin, err)
+		return nil, fmt.Errorf("找不到 Codex 可执行文件 %q", bin)
+	}
+	log.Printf("codex app-server: stage=resolve_binary complete path=%q", path)
+	cmd := exec.Command(path, "app-server", "--stdio")
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		log.Printf("codex app-server: stage=stdin_pipe failed err=%v", err)
+		return nil, fmt.Errorf("创建 Codex app-server 标准输入管道：%w", err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		log.Printf("codex app-server: stage=stdout_pipe failed err=%v", err)
+		return nil, fmt.Errorf("创建 Codex app-server 标准输出管道：%w", err)
+	}
+	// Keep app-server diagnostics visible so startup failures are not hidden.
+	cmd.Stderr = os.Stderr
+	log.Printf("codex app-server: stage=process_start command=%q args=%q", path, cmd.Args[1:])
+	if err = cmd.Start(); err != nil {
+		log.Printf("codex app-server: stage=process_start failed err=%v", err)
+		return nil, fmt.Errorf("启动 codex app-server：%w", err)
+	}
+	p := &process{
+		cmd:              cmd,
+		input:            in,
+		waiters:          map[string]chan response{},
+		pendingUserInput: map[string]json.RawMessage{},
+		done:             make(chan struct{}),
+		notifications:    make(chan response, 128),
+	}
+	log.Printf("codex app-server: stage=process_start complete pid=%d", cmd.Process.Pid)
+	go p.read(out)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	log.Printf("codex app-server: stage=initialize started pid=%d", cmd.Process.Pid)
+	_, err = p.requestContext(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "codex_workflow_workbench", "version": "0.1.0"}, "capabilities": map[string]any{"experimentalApi": true}})
+	if err != nil {
+		log.Printf("codex app-server: stage=initialize failed pid=%d err=%v", cmd.Process.Pid, err)
+		p.close()
+		return nil, fmt.Errorf("app-server 初始化失败：%w", err)
+	}
+	log.Printf("codex app-server: stage=initialize complete pid=%d", cmd.Process.Pid)
+	if err = p.notify("initialized", map[string]any{}); err != nil {
+		log.Printf("codex app-server: stage=initialized_notification failed pid=%d err=%v", cmd.Process.Pid, err)
+		p.close()
+		return nil, err
+	}
+	log.Printf("codex app-server: stage=ready pid=%d", cmd.Process.Pid)
+	return p, nil
+}
+
+func (p *process) setCallbacks(callbacks Callbacks) {
+	p.mu.Lock()
+	p.callbacks = callbacks
+	p.mu.Unlock()
+}
+func (p *process) read(out io.Reader) {
+	defer func() {
+		if err := p.cmd.Wait(); err != nil {
+			log.Printf("codex app-server: process_exit pid=%d err=%v", p.cmd.Process.Pid, err)
+		} else {
+			log.Printf("codex app-server: process_exit pid=%d", p.cmd.Process.Pid)
+		}
+		p.mu.Lock()
+		p.activeTurnID = ""
+		callback, intentional := p.callbacks.OnExited, p.closing
+		p.mu.Unlock()
+		close(p.done)
+		if !intentional && callback != nil {
+			go callback()
+		}
+	}()
+	scanner := bufio.NewScanner(out)
+	scanner.Buffer(make([]byte, 4096), 8<<20)
+	for scanner.Scan() {
+		var msg response
+		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+			log.Printf("codex app-server: invalid_json pid=%d err=%v", p.cmd.Process.Pid, err)
+			continue
+		}
+		if msg.Method != "" {
+			if len(msg.ID) > 0 {
+				p.handleServerRequest(msg)
+			} else {
+				p.handleNotification(msg)
+			}
+			continue
+		}
+		if len(msg.ID) == 0 {
+			continue
+		}
+		var id string
+		_ = json.Unmarshal(msg.ID, &id)
+		p.mu.Lock()
+		ch := p.waiters[id]
+		delete(p.waiters, id)
+		p.mu.Unlock()
+		if ch != nil {
+			ch <- msg
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		log.Printf("codex app-server: stdout_read_failed pid=%d err=%v", p.cmd.Process.Pid, err)
+	}
+	p.mu.Lock()
+	for id, ch := range p.waiters {
+		delete(p.waiters, id)
+		ch <- response{
+			Error: &struct {
+				Message string `json:"message"`
+			}{
+				Message: "app-server 连接已关闭",
+			},
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (p *process) handleServerRequest(msg response) {
+	if msg.Method != "item/tool/requestUserInput" {
+		p.respondServerError(msg.ID, -32601, "unsupported app-server request")
+		return
+	}
+	var params struct {
+		ThreadID  string              `json:"threadId"`
+		TurnID    string              `json:"turnId"`
+		ItemID    string              `json:"itemId"`
+		Questions []UserInputQuestion `json:"questions"`
+	}
+	if err := json.Unmarshal(msg.Params, &params); err != nil || params.ThreadID == "" || len(params.Questions) == 0 {
+		p.respondServerError(msg.ID, -32602, "invalid user input request")
+		return
+	}
+	requestID := jsonRPCIDKey(msg.ID)
+	if requestID == "" {
+		p.respondServerError(msg.ID, -32600, "invalid request id")
+		return
+	}
+	p.mu.Lock()
+	p.pendingUserInput[requestID] = append(json.RawMessage(nil), msg.ID...)
+	callback := p.callbacks.OnUserInput
+	p.mu.Unlock()
+	if callback == nil {
+		p.respondServerError(msg.ID, -32603, "user input is not available")
+		return
+	}
+	callback(UserInputRequest{
+		RequestID: requestID,
+		ThreadID:  params.ThreadID,
+		TurnID:    params.TurnID,
+		ItemID:    params.ItemID,
+		Questions: params.Questions,
+	})
+}
+
+func jsonRPCIDKey(id json.RawMessage) string {
+	var value string
+	if json.Unmarshal(id, &value) == nil {
+		return value
+	}
+	return strings.TrimSpace(string(id))
+}
+
+func (p *process) respondServerError(id json.RawMessage, code int, message string) {
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      json.RawMessage(id),
+		"error":   map[string]any{"code": code, "message": message},
+	})
+	if err == nil {
+		_ = p.write(body)
+	}
+}
+
+func (p *process) handleNotification(msg response) {
+	startedTurnID := ""
+	if msg.Method == "turn/started" {
+		var params struct {
+			Turn struct {
+				ID string `json:"id"`
+			} `json:"turn"`
+		}
+		if json.Unmarshal(msg.Params, &params) == nil {
+			startedTurnID = params.Turn.ID
+		}
+	}
+	completedTurnID := ""
+	if msg.Method == "turn/completed" {
+		var params struct {
+			Turn struct {
+				ID string `json:"id"`
+			} `json:"turn"`
+		}
+		if json.Unmarshal(msg.Params, &params) == nil {
+			completedTurnID = params.Turn.ID
+		}
+	}
+	p.mu.Lock()
+	callbacks := p.callbacks
+	phase := p.activePhase
+	if startedTurnID != "" {
+		p.activeTurnID = startedTurnID
+		p.streamItemID = ""
+	}
+	if completedTurnID != "" && p.activeTurnID == completedTurnID {
+		p.activeTurnID = ""
+	}
+	if completedTurnID != "" {
+		p.lastCompletedTurnID = completedTurnID
+	}
+	summary := eventSummary(msg)
+	shouldEmitEvent := summary != "" && summary != p.lastEventSummary
+	if shouldEmitEvent {
+		p.lastEventSummary = summary
+	}
+	p.mu.Unlock()
+	if callbacks.OnEvent != nil && shouldEmitEvent {
+		go callbacks.OnEvent(Event{
+			Summary: summary,
+		})
+	}
+	if msg.Method == "turn/started" && callbacks.OnTurnStarted != nil {
+		callbacks.OnTurnStarted()
+	}
+	if (msg.Method == "item/agentMessage/delta" || msg.Method == "item/plan/delta") && callbacks.OnMessageDelta != nil {
+		var params struct {
+			ItemID string `json:"itemId"`
+			Delta  string `json:"delta"`
+			Text   string `json:"text"`
+		}
+		if json.Unmarshal(msg.Params, &params) == nil {
+			if params.Delta == "" {
+				params.Delta = params.Text
+			}
+			if params.Delta != "" {
+				itemID := msg.Method + ":" + params.ItemID
+				if p.streamItemID != "" && p.streamItemID != itemID {
+					params.Delta = "\n\n" + params.Delta
+				}
+				p.streamItemID = itemID
+				callbacks.OnMessageDelta(params.Delta)
+			}
+		}
+	}
+	if (msg.Method == "item/started" || msg.Method == "item/completed") && callbacks.OnStep != nil {
+		var params struct {
+			Item json.RawMessage `json:"item"`
+		}
+		if json.Unmarshal(msg.Params, &params) == nil {
+			if step, ok := stepFromItem(params.Item, msg.Method == "item/completed"); ok {
+				callbacks.OnStep(step)
+			}
+		}
+	}
+	if msg.Method != "turn/completed" || callbacks.OnTurnCompleted == nil {
+		return
+	}
+	var params struct {
+		Turn struct {
+			Status string `json:"status"`
+			Error  *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			Items []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"items"`
+		} `json:"turn"`
+	}
+	if json.Unmarshal(msg.Params, &params) != nil {
+		return
+	}
+	var text, finalSummary string
+	for _, item := range params.Turn.Items {
+		if item.Type == "agentMessage" || item.Type == "plan" {
+			if text != "" {
+				text += "\n"
+			}
+			text += item.Text
+			if item.Type == "agentMessage" {
+				finalSummary = item.Text
+			}
+		}
+	}
+	result := TurnResult{
+		Phase:   phase,
+		Text:    text,
+		Summary: finalSummary,
+		Status:  params.Turn.Status,
+	}
+	if params.Turn.Error != nil {
+		result.Error = params.Turn.Error.Message
+	}
+	go callbacks.OnTurnCompleted(result)
+}
+
+func eventSummary(msg response) string {
+	switch msg.Method {
+	case "turn/started":
+		return "Codex 开始处理"
+	case "turn/completed":
+		return "Codex 本轮处理完成"
+	case "item/started":
+		return "Codex 开始执行活动"
+	case "item/agentMessage/delta":
+		return "Codex 正在生成回复"
+	default:
+		return ""
+	}
+}
+
+func (p *process) request(method string, params any) (json.RawMessage, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return p.requestContext(ctx, method, params)
+}
+func (p *process) requestContext(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	p.mu.Lock()
+	p.seq++
+	id := fmt.Sprint(p.seq)
+	ch := make(chan response, 1)
+	p.waiters[id] = ch
+	p.mu.Unlock()
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+	if err != nil {
+		log.Printf("codex app-server: rpc_encode_failed method=%s id=%s err=%v", method, id, err)
+		return nil, err
+	}
+	if err = p.write(body); err != nil {
+		p.mu.Lock()
+		delete(p.waiters, id)
+		p.mu.Unlock()
+		log.Printf("codex app-server: rpc_write_failed method=%s id=%s err=%v", method, id, err)
+		return nil, err
+	}
+	select {
+	case got := <-ch:
+		if got.Error != nil {
+			log.Printf("codex app-server: rpc_failed method=%s id=%s err=%s", method, id, got.Error.Message)
+			return nil, errors.New(got.Error.Message)
+		}
+		log.Printf("codex app-server: rpc_complete method=%s id=%s", method, id)
+		return got.Result, nil
+	case <-ctx.Done():
+		p.mu.Lock()
+		delete(p.waiters, id)
+		p.mu.Unlock()
+		log.Printf("codex app-server: rpc_timeout method=%s id=%s err=%v", method, id, ctx.Err())
+		return nil, ctx.Err()
+	case <-p.done:
+		log.Printf("codex app-server: rpc_failed method=%s id=%s reason=process_exited", method, id)
+		return nil, errors.New("app-server 已退出")
+	}
+}
+func (p *process) notify(method string, params any) error {
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+	if err != nil {
+		return err
+	}
+	return p.write(body)
+}
+func (p *process) write(body []byte) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	_, err := p.input.Write(append(body, '\n'))
+	return err
+}
+func (p *process) turn(threadID, prompt string, options TurnOptions) error {
+	params := map[string]any{"threadId": threadID, "input": []any{map[string]any{"type": "text", "text": prompt}}}
+	if options.ServiceTier != "" {
+		params["serviceTier"] = options.ServiceTier
+	}
+	phase := promptPhase(prompt)
+	p.mu.Lock()
+	p.activePhase = phase
+	p.mu.Unlock()
+	mode := "default"
+	if phase == "plan" {
+		mode = "plan"
+	}
+	settings := map[string]any{"model": options.Model}
+	if options.ReasoningEffort != "" {
+		settings["reasoning_effort"] = options.ReasoningEffort
+	}
+	params["collaborationMode"] = map[string]any{"mode": mode, "settings": settings}
+	switch phase {
+	case "plan":
+		params["sandboxPolicy"] = map[string]any{"type": "readOnly"}
+	case "development", "fix", "dev_review":
+		params["sandboxPolicy"] = map[string]any{"type": "workspaceWrite"}
+	default:
+		params["sandboxPolicy"] = map[string]any{"type": "readOnly"}
+	}
+	log.Printf("codex app-server: stage=turn_start started thread_id=%s phase=%q model=%q reasoning_effort=%q service_tier=%q", threadID, phase, options.Model, options.ReasoningEffort, options.ServiceTier)
+	raw, err := p.request("turn/start", params)
+	if err != nil {
+		log.Printf("codex app-server: stage=turn_start failed thread_id=%s phase=%q err=%v", threadID, phase, err)
+		return fmt.Errorf("提交 Codex 指令失败：%w", err)
+	}
+	var result struct {
+		Turn struct {
+			ID string `json:"id"`
+		} `json:"turn"`
+	}
+	if json.Unmarshal(raw, &result) == nil && result.Turn.ID != "" {
+		p.mu.Lock()
+		if p.lastCompletedTurnID != result.Turn.ID {
+			p.activeTurnID = result.Turn.ID
+		}
+		p.mu.Unlock()
+	}
+	log.Printf("codex app-server: stage=turn_start accepted thread_id=%s phase=%q", threadID, phase)
+	return nil
+}
+
+func (p *process) steer(threadID, turnID, prompt string) error {
+	params := map[string]any{
+		"threadId":       threadID,
+		"expectedTurnId": turnID,
+		"input": []any{
+			map[string]any{
+				"type": "text",
+				"text": prompt,
+			},
+		},
+	}
+	log.Printf("codex app-server: stage=turn_steer started thread_id=%s turn_id=%s", threadID, turnID)
+	raw, err := p.request("turn/steer", params)
+	if err != nil {
+		log.Printf("codex app-server: stage=turn_steer failed thread_id=%s turn_id=%s err=%v", threadID, turnID, err)
+		return fmt.Errorf("发送 Codex 执行中引导失败：%w", err)
+	}
+	var result struct {
+		TurnID string `json:"turnId"`
+	}
+	if json.Unmarshal(raw, &result) == nil && result.TurnID != "" {
+		p.mu.Lock()
+		p.activeTurnID = result.TurnID
+		p.mu.Unlock()
+	}
+	log.Printf("codex app-server: stage=turn_steer accepted thread_id=%s turn_id=%s", threadID, turnID)
+	return nil
+}
+
+func (p *process) currentTurnID() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.activeTurnID
+}
+
+func promptPhase(prompt string) string {
+	instructions, _, _ := strings.Cut(prompt, "\nUser request or context:\n")
+	for _, line := range strings.Split(instructions, "\n") {
+		if phase, ok := strings.CutPrefix(line, "Phase: "); ok {
+			name, _, _ := strings.Cut(phase, ".")
+			return name
+		}
+	}
+	return ""
+}
+func (p *process) close() {
+	p.mu.Lock()
+	p.closing = true
+	p.mu.Unlock()
+	_ = p.input.Close()
+	if p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
+	select {
+	case <-p.done:
+	case <-time.After(3 * time.Second):
+	}
+}

@@ -1,0 +1,85 @@
+package codex
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+type turnRequestWriter func([]byte) (int, error)
+
+func (w turnRequestWriter) Write(body []byte) (int, error) { return w(body) }
+func (w turnRequestWriter) Close() error                   { return nil }
+
+func TestTurnSendsReasoningEffortWithCollaborationMode(t *testing.T) {
+	const threadID = "test-turn-options"
+	p := &process{
+		waiters: map[string]chan response{},
+		done:    make(chan struct{}),
+	}
+	registry.Lock()
+	registry.threads[threadID] = p
+	registry.Unlock()
+	t.Cleanup(func() {
+		registry.Lock()
+		delete(registry.threads, threadID)
+		registry.Unlock()
+	})
+
+	var request struct {
+		ID     string `json:"id"`
+		Method string `json:"method"`
+		Params struct {
+			ServiceTier       string `json:"serviceTier"`
+			CollaborationMode struct {
+				Mode     string            `json:"mode"`
+				Settings map[string]string `json:"settings"`
+			} `json:"collaborationMode"`
+		} `json:"params"`
+	}
+	p.input = turnRequestWriter(func(body []byte) (int, error) {
+		request.Params.CollaborationMode.Settings = nil
+		if err := json.Unmarshal(body, &request); err != nil {
+			return 0, err
+		}
+		p.mu.Lock()
+		waiter := p.waiters[request.ID]
+		delete(p.waiters, request.ID)
+		p.mu.Unlock()
+		waiter <- response{Result: json.RawMessage(`{}`)}
+		return len(body), nil
+	})
+
+	options := TurnOptions{
+		Model:           "gpt-6.2-sol",
+		ReasoningEffort: "max",
+		ServiceTier:     "priority",
+	}
+	if err := SendWithOptions(threadID, "Phase: plan.", Callbacks{}, options); err != nil {
+		t.Fatal(err)
+	}
+	mode := request.Params.CollaborationMode
+	if request.Method != "turn/start" || mode.Mode != "plan" || mode.Settings["model"] != "gpt-6.2-sol" ||
+		mode.Settings["reasoning_effort"] != "max" || request.Params.ServiceTier != "priority" {
+		t.Fatalf("unexpected Plan turn parameters: %+v", request.Params)
+	}
+
+	if err := Send(threadID, "Phase: development.", Callbacks{}); err != nil {
+		t.Fatal(err)
+	}
+	mode = request.Params.CollaborationMode
+	if mode.Mode != "default" || mode.Settings["reasoning_effort"] != "max" {
+		t.Fatalf("follow-up turn lost its reasoning effort: %+v", mode)
+	}
+
+	if err := SendWithOptions(threadID, "Phase: development.", Callbacks{}, TurnOptions{
+		Model:       "gpt-6-luna",
+		ServiceTier: "default",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mode = request.Params.CollaborationMode
+	if _, inherited := mode.Settings["reasoning_effort"]; inherited || mode.Settings["model"] != "gpt-6-luna" ||
+		request.Params.ServiceTier != "default" {
+		t.Fatalf("unexpected settings after changing models: %+v", request.Params)
+	}
+}

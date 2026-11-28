@@ -1,0 +1,78 @@
+package mysql
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"gorm.io/gorm"
+)
+
+// Migrate creates missing tables, then applies the data-preserving workflow migrations.
+func Migrate(ctx context.Context, db *gorm.DB) error {
+	db = db.WithContext(ctx)
+	if err := db.AutoMigrate(
+		&migrationRecord{},
+		&taskRecord{},
+		&approvalRecord{},
+		&eventRecord{},
+	); err != nil {
+		return err
+	}
+
+	// Version 2 removes stored Codex conversation text while retaining event metadata.
+	if err := applyMigration(db, 2, func(tx *gorm.DB) error {
+		var events []eventRecord
+		if err := tx.Where("kind IN ?", []string{"user", "codex"}).Find(&events).Error; err != nil {
+			return err
+		}
+		for i := range events {
+			if events[i].Kind == "user" {
+				events[i].Message = "用户提交了后续指令"
+			} else {
+				events[i].Message = "Codex 活动正文已改为通过会话 ID 查询"
+			}
+			if err := tx.Save(&events[i]).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// AutoMigrate adds the implementation preference column before recording version 3.
+	if err := applyMigration(db, 3, func(*gorm.DB) error {
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// GORM does not remove obsolete columns during AutoMigrate, so version 4 drops rules_json explicitly.
+	return applyMigration(db, 4, func(tx *gorm.DB) error {
+		if tx.Migrator().HasColumn(&taskRecord{}, "rules_json") {
+			return tx.Migrator().DropColumn(&taskRecord{}, "rules_json")
+		}
+		return nil
+	})
+}
+
+// applyMigration skips completed versions and records a version only after its changes succeed.
+func applyMigration(db *gorm.DB, version int, migrate func(*gorm.DB) error) error {
+	var record migrationRecord
+	err := db.First(&record, "version = ?", version).Error
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+
+	if err := migrate(db); err != nil {
+		return err
+	}
+	return db.Create(&migrationRecord{
+		Version:   version,
+		AppliedAt: time.Now().UTC(),
+	}).Error
+}

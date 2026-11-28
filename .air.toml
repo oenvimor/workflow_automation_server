@@ -1,0 +1,17 @@
+root = "."
+tmp_dir = "tmp"
+
+[build]
+cmd = "go build -o ./tmp/workflow-automation ./cmd"
+bin = "./tmp/workflow-automation"
+delay = 500
+include_ext = ["go"]
+include_file = ["go.mod", "go.sum"]
+exclude_dir = ["tmp", "vendor", ".git"]
+stop_on_error = true
+send_interrupt = true
+kill_delay = "500ms"
+
+[log]
+time = true
+main_only = true

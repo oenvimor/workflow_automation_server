@@ -1,0 +1,271 @@
+package controller
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"time"
+
+	"gorm.io/gorm"
+	"workflow-automation/internal/codex"
+	"workflow-automation/internal/domain"
+	"workflow-automation/internal/service"
+)
+
+type Workflow struct {
+	service *service.Workflow
+}
+
+func NewWorkflow(s *service.Workflow) *Workflow {
+	return &Workflow{
+		service: s,
+	}
+}
+func (c *Workflow) Health(w http.ResponseWriter, r *http.Request) {
+	v, _ := c.service.Status(r.Context())
+	if v.Connections.MySQL != "online" {
+		writeError(w, 503, "mysql_unavailable", "MySQL 不可用")
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+func (c *Workflow) Status(w http.ResponseWriter, r *http.Request) {
+	v, _ := c.service.Status(r.Context())
+	writeJSON(w, 200, v)
+}
+func (c *Workflow) ListTasks(w http.ResponseWriter, r *http.Request) {
+	v, err := c.service.List(r.Context())
+	if err != nil {
+		writeError(w, 503, "mysql_unavailable", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"list": v})
+}
+func (c *Workflow) CreateTask(w http.ResponseWriter, r *http.Request) {
+	log.Printf("http create_task: stage=request_received")
+	var req struct {
+		RepositoryPath         string `json:"repositoryPath"`
+		Requirement            string `json:"requirement"`
+		ImplementationApproach string `json:"implementationApproach"`
+	}
+	if !decode(w, r, &req) {
+		log.Printf("http create_task: stage=decode failed")
+		return
+	}
+	log.Printf("http create_task: stage=service_create started")
+	t, err := c.service.Create(r.Context(), req.RepositoryPath, req.Requirement, req.ImplementationApproach)
+	if err != nil {
+		log.Printf("http create_task: stage=service_create failed err=%v", err)
+		status := 400
+		code := "validation_error"
+		var persistenceErr *service.PersistenceError
+		if errors.As(err, &persistenceErr) {
+			status = 503
+			code = "mysql_unavailable"
+		}
+		writeError(w, status, code, err.Error())
+		return
+	}
+	log.Printf("http create_task: stage=complete task_id=%s status=%s", t.ID, t.Status)
+	writeJSON(w, 201, t)
+}
+func (c *Workflow) GetTask(w http.ResponseWriter, r *http.Request) {
+	t, err := c.service.Get(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeError(w, 404, "not_found", "任务不存在")
+		} else {
+			writeError(w, 500, "internal_error", err.Error())
+		}
+		return
+	}
+	writeJSON(w, 200, t)
+}
+func (c *Workflow) Conversation(w http.ResponseWriter, r *http.Request) {
+	messages, err := c.service.Conversation(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeError(w, 404, "not_found", "任务不存在")
+		} else {
+			writeError(w, 502, "codex_unavailable", err.Error())
+		}
+		return
+	}
+	writeJSON(w, 200, messages)
+}
+func (c *Workflow) ConversationEvents(w http.ResponseWriter, r *http.Request) {
+	replay, updates, cancel, err := c.service.SubscribeConversation(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeError(w, 404, "not_found", "任务不存在")
+		} else {
+			writeError(w, 500, "conversation_stream_error", err.Error())
+		}
+		return
+	}
+	defer cancel()
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, 500, "stream_unsupported", "当前服务器不支持实时会话")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	writeUpdate := func(update service.ConversationUpdate) bool {
+		payload, marshalErr := json.Marshal(responseEnvelope{
+			Code: "200",
+			Data: update,
+		})
+		if marshalErr != nil {
+			return false
+		}
+		if _, writeErr := fmt.Fprintf(w, "event: conversation\ndata: %s\n\n", payload); writeErr != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+	for _, update := range replay {
+		if !writeUpdate(update) {
+			return
+		}
+	}
+
+	heartbeat := time.NewTicker(20 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		select {
+		case update, open := <-updates:
+			if !open || !writeUpdate(update) {
+				return
+			}
+		case <-heartbeat.C:
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+func (c *Workflow) SendMessage(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Message string `json:"message"`
+		codex.TurnOptions
+	}
+	if !decode(w, r, &req) || !validateTurnOptions(w, req.TurnOptions) {
+		return
+	}
+	if err := c.service.Send(r.Context(), r.PathValue("id"), req.Message, req.TurnOptions); err != nil {
+		writeError(w, 409, "codex_error", err.Error())
+		return
+	}
+	writeJSON(w, 202, map[string]bool{"accepted": true})
+}
+
+func validateTurnOptions(w http.ResponseWriter, options codex.TurnOptions) bool {
+	switch options.ServiceTier {
+	case "", "default", "priority":
+	default:
+		writeError(w, 400, "invalid_service_tier", "速度仅支持普通或快速")
+		return false
+	}
+	if err := codex.ValidateReasoningEffort(options.Model, options.ReasoningEffort); err != nil {
+		writeError(w, 400, "invalid_reasoning_effort", err.Error())
+		return false
+	}
+	return true
+}
+
+func (c *Workflow) Stop(w http.ResponseWriter, r *http.Request) {
+	if err := c.service.Stop(r.Context(), r.PathValue("id")); err != nil {
+		writeError(w, 409, "codex_stop_error", err.Error())
+		return
+	}
+	writeJSON(w, 202, map[string]bool{"accepted": true})
+}
+
+func (c *Workflow) Models(w http.ResponseWriter, r *http.Request) {
+	models, err := codex.Models()
+	if err != nil {
+		writeError(w, 502, "codex_unavailable", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"list": models})
+}
+func (c *Workflow) Approval(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		domain.ApprovalAction
+		codex.TurnOptions
+	}
+	if !decode(w, r, &req) || !validateTurnOptions(w, req.TurnOptions) {
+		return
+	}
+	if err := c.service.Approve(r.Context(), r.PathValue("id"), req.ApprovalAction, req.TurnOptions); err != nil {
+		writeError(w, 409, "approval_error", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]string{"status": "updated"})
+}
+func (c *Workflow) ArchiveTask(w http.ResponseWriter, r *http.Request) {
+	c.setTaskArchived(w, r, true)
+}
+func (c *Workflow) RestoreTask(w http.ResponseWriter, r *http.Request) {
+	c.setTaskArchived(w, r, false)
+}
+func (c *Workflow) setTaskArchived(w http.ResponseWriter, r *http.Request, archived bool) {
+	if err := c.service.SetArchived(r.Context(), r.PathValue("id"), archived); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeError(w, 404, "not_found", "任务不存在")
+		} else {
+			writeError(w, 500, "archive_error", err.Error())
+		}
+		return
+	}
+	status := "restored"
+	if archived {
+		status = "archived"
+	}
+	writeJSON(w, 200, map[string]string{
+		"status": status,
+	})
+}
+func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	defer r.Body.Close()
+	if err := jsonNewDecoder(r.Body).Decode(dst); err != nil {
+		writeError(w, 400, "invalid_json", "请求内容无效")
+		return false
+	}
+	return true
+}
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = encodeJSON(w, responseEnvelope{
+		Code: "200",
+		Data: v,
+	})
+}
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = encodeJSON(w, responseEnvelope{
+		Code: code,
+		Data: map[string]any{},
+		Msg:  message,
+	})
+}
+
+type responseEnvelope struct {
+	Code   string `json:"code"`
+	Data   any    `json:"data"`
+	Msg    string `json:"msg"`
+	Detail string `json:"detail"`
+}

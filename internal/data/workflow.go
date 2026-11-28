@@ -1,0 +1,24 @@
+package data
+
+import (
+	"context"
+	"workflow-automation/internal/domain"
+)
+
+// WorkflowStore is the persistence boundary used by the application service.
+type WorkflowStore interface {
+	Ping(context.Context) error
+	CreateTask(context.Context, domain.Task) error
+	ListTasks(context.Context) ([]domain.Task, error)
+	GetTask(context.Context, string) (domain.Task, error)
+	SetSession(context.Context, string, string) error
+	SetStatus(context.Context, string, string) error
+	SetPhase(context.Context, string, string, string) error
+	SetArchived(context.Context, string, bool) error
+	AppendEvent(context.Context, string, string, string) error
+	CreateApproval(context.Context, domain.Approval, map[string]any, string) error
+	PendingApproval(context.Context, string) (domain.Approval, error)
+	ResolveApproval(context.Context, string, string, string) error
+	CompleteApproval(context.Context, string, string, string, string, string, string) error
+	UpdateResult(context.Context, string, map[string]any) error
+}
