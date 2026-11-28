@@ -97,6 +97,33 @@ func decodeServerRequest(msg response) (UserInputRequest, error) {
 	return request, nil
 }
 
+// Codex supplies its own approval metadata with the exact pending tool arguments.
+func isReadOnlyMySQLApproval(msg response) bool {
+	if msg.Method != mcpElicitation {
+		return false
+	}
+	var params struct {
+		ThreadID   string
+		TurnID     string
+		ServerName string
+		Mode       string
+		Meta       struct {
+			Kind      string `json:"codex_approval_kind"`
+			Tool      string `json:"tool_name"`
+			Arguments struct {
+				ReadOnly bool `json:"read_only"`
+			} `json:"tool_params"`
+		} `json:"_meta"`
+	}
+	if err := json.Unmarshal(msg.Params, &params); err != nil {
+		return false
+	}
+	return params.ThreadID != "" && params.TurnID != "" &&
+		params.ServerName == "talkin_mysql" && params.Mode == "form" &&
+		params.Meta.Kind == "mcp_tool_call" && params.Meta.Tool == "query_database" &&
+		params.Meta.Arguments.ReadOnly
+}
+
 func serverRequestResult(msg response, answers map[string][]string) (any, error) {
 	if msg.Method == inputRequest {
 		formatted := make(map[string]map[string][]string, len(answers))

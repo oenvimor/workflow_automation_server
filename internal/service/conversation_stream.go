@@ -25,6 +25,7 @@ type conversationHub struct {
 }
 
 type conversationState struct {
+	development          developmentRun
 	restarting           bool
 	steps                []codex.Step
 	active               bool
@@ -129,6 +130,12 @@ func (h *conversationHub) publish(taskID string, update ConversationUpdate) {
 			close(subscriber)
 		}
 	}
+}
+
+func (h *conversationHub) currentTurnText(taskID string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.state(taskID).currentText.String()
 }
 
 func (h *conversationHub) markPlanTurn(taskID string) {

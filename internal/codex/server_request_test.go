@@ -2,6 +2,7 @@ package codex
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -48,5 +49,23 @@ func TestWorkbenchApprovalResponses(t *testing.T) {
 				t.Fatalf("got %s, want %s", reply, want)
 			}
 		})
+	}
+}
+
+func TestReadOnlyMySQLApprovalRequiresExactMetadata(t *testing.T) {
+	const base = `{"threadId":"thread","turnId":"turn","mode":"form","serverName":"talkin_mysql","_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"query_database","tool_params":{"read_only":true}}}`
+	for _, tt := range []struct {
+		params string
+		want   bool
+	}{
+		{base, true},
+		{strings.Replace(base, "true", "false", 1), false},
+		{strings.Replace(base, `"read_only":true`, `"limit":1`, 1), false},
+		{strings.Replace(base, "talkin_mysql", "another_server", 1), false},
+		{strings.Replace(base, "query_database", "list_tables", 1), false},
+	} {
+		if got := isReadOnlyMySQLApproval(response{Method: mcpElicitation, Params: json.RawMessage(tt.params)}); got != tt.want {
+			t.Errorf("got %t, want %t for %s", got, tt.want, tt.params)
+		}
 	}
 }

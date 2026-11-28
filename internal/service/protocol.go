@@ -8,18 +8,20 @@ import (
 )
 
 const workflowMarker = "WORKFLOW_EVENT:"
+const userRequestHeader = "\nUser request or context:\n"
 const (
 	planQAPhase          = "plan_qa"
 	developmentPlanPhase = "development_plan"
 )
 
 type workflowEvent struct {
-	Type      string        `json:"type"`
-	Summary   string        `json:"summary"`
-	APIChange bool          `json:"apiChange"`
-	Changes   []change      `json:"changes"`
-	Checks    []string      `json:"checks"`
-	Risks     []domain.Risk `json:"risks"`
+	Type       string        `json:"type"`
+	Summary    string        `json:"summary"`
+	NextAction string        `json:"nextAction"`
+	APIChange  bool          `json:"apiChange"`
+	Changes    []change      `json:"changes"`
+	Checks     []string      `json:"checks"`
+	Risks      []domain.Risk `json:"risks"`
 }
 
 type change struct {
@@ -64,7 +66,7 @@ func workflowPrompt(phase, userText string) string {
 	case developmentPlanPhase:
 		instruction = `Phase: development_plan. The approved work remains in development. Discuss the current implementation boundaries in read-only Plan mode. Inspect the repository when helpful, clarify unresolved requirements, and use native request_user_input for focused questions. Do not edit files, submit another approval request, or emit a WORKFLOW_EVENT. Development resumes when the user sends a message in Default mode.`
 	case "development":
-		instruction = `Phase: development. Start implementing the user-approved plan immediately and run necessary checks. Use the native request_user_input tool for specific missing facts or decisions that block implementation and cannot be resolved from the repository or approved plan. Ask focused questions and continue implementing after the user answers without requesting approval again. Use reasonable assumptions for reversible decisions and proceed with independent work when possible. Stop before commit/push/deploy. When implementation is complete emit {"type":"development_complete","summary":"...","changes":[{"file":"...","summary":"..."}]}.`
+		instruction = `Phase: development. Start implementing the user-approved plan immediately and run necessary checks. Use the native request_user_input tool for specific missing facts or decisions that block implementation and cannot be resolved from the repository or approved plan. Ask focused questions and continue implementing after the user answers without requesting approval again. Use reasonable assumptions for reversible decisions and proceed with independent work when possible. When entering or resuming development, inspect relevant project instructions, git status and diffs, current implementation, and available test results. Verify what is already implemented before selecting the next actionable item. Keep implementing and verifying in the current turn while a concrete next step is available. If a turn must end before development is complete, provide a concise factual checkpoint without secrets, raw output or transcript text and emit {"type":"development_checkpoint","summary":"verified progress","nextAction":"concrete next action","checks":["verification result"]}; the workbench can continue from it. A list of unfinished items is not a stopping point. If an external blocker genuinely prevents all further in-scope work, explain the blocker and required user action in the visible reply, then emit {"type":"development_blocked","summary":"..."}. Stop before commit/push/deploy. When implementation is complete emit {"type":"development_complete","summary":"...","changes":[{"file":"...","summary":"..."}]}.`
 	case "code_review":
 		instruction = `Phase: code_review. Review current changes for bugs, security, compatibility, performance and business risks; do not edit files. Emit {"type":"review_complete","summary":"...","checks":["..."],"risks":[{"id":"stable-id","category":"bug|business_risk|performance|compatibility|security|other","title":"...","location":"file:line","impact":"...","suggestion":"..."}]}. Use an empty risks array when none are found.`
 	case "fix":
@@ -76,6 +78,6 @@ func workflowPrompt(phase, userText string) string {
 	default:
 		instruction = `Continue the current discussion. Do not infer or bypass a human workflow gate.`
 	}
-	database := "For requested Talkin account ID lookups by TID, use talkin_mysql.lookup_account_by_tid directly with the requested connection and TID. For other read-only database requests, inspect the schema as needed and run the actual query within the same turn. Use the filters the user supplied and report the real rows or specific error."
-	return base + "\n" + instruction + "\n" + database + "\nUser request or context:\n" + userText
+	database := "For read-only database requests, inspect the schema as needed and run the actual query within the same turn. With talkin_mysql.query_database, set read_only=true for SELECT queries. Use the supplied filters, report real rows or the specific error, and check indexes before retrying a timed-out count. Only use unrestricted SQL when the requested operation requires it."
+	return base + "\n" + instruction + "\n" + database + userRequestHeader + userText
 }

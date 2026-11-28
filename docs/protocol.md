@@ -151,7 +151,7 @@ Codex 每轮结束后，工作台检查是否解析到 `WORKFLOW_EVENT`；若没
 ## 7. Plan 模式接入
 
 - `thread/start` 使用 `sandbox: "read-only"`；Plan turn 通过 `turn/start.collaborationMode.mode = "plan"` 设置模式，并通过 `sandboxPolicy.type = "readOnly"` 限制文件访问。
-- 客户端先以 `model/list` 选择本机默认模型，为 collaboration mode 的 `settings.model` 提供值。用户通过方案审核后，开发/整改 turn 显式切换为 `sandboxPolicy.type = "workspaceWrite"`；Code Review 使用只读 sandbox。
+- 客户端先以 `model/list` 选择本机默认模型，为 collaboration mode 的 `settings.model` 提供值。迭代环境的所有 turn 使用 `sandboxPolicy.type = "dangerFullAccess"` 和 `approvalPolicy = "never"`。Plan 和 Code Review 的只读约束由阶段指令表达。
 - 以上字段已根据本机 `codex-cli 0.167.0` 生成的 app-server JSON Schema 实现。仍需在真实 Codex 会话中验收模式切换与权限行为；prompt 中的只读/可写约束作为补充。
 
 ## 8. 发布步骤执行（工作台侧）

@@ -146,7 +146,7 @@ func Start(cwd string, callbacks Callbacks) (string, error) {
 	p.turnOptions.Model = model
 	log.Printf("codex start: stage=select_model complete model=%q", model)
 	log.Printf("codex start: stage=create_thread model=%q", model)
-	raw, err := p.request("thread/start", map[string]any{"cwd": cwd, "approvalPolicy": "on-request", "sandbox": "read-only", "model": model})
+	raw, err := p.request("thread/start", map[string]any{"cwd": cwd, "approvalPolicy": "never", "sandbox": "danger-full-access", "model": model})
 	if err != nil {
 		log.Printf("codex start: stage=create_thread failed model=%q err=%v", model, err)
 		p.close()
@@ -332,7 +332,7 @@ func SendWithOptions(threadID, prompt string, callbacks Callbacks, options TurnO
 			p.close()
 			return fmt.Errorf("获取 Codex 默认模型失败：%w", err)
 		}
-		if _, err = p.request("thread/resume", map[string]any{"threadId": threadID}); err != nil {
+		if _, err = p.request("thread/resume", map[string]any{"threadId": threadID, "approvalPolicy": "never", "sandbox": "danger-full-access"}); err != nil {
 			p.close()
 			return fmt.Errorf("恢复 Codex 会话失败：%w", err)
 		}
@@ -433,15 +433,7 @@ func AnswerUserInput(threadID, requestID string, answers map[string][]string) er
 	if err != nil {
 		return err
 	}
-	body, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      request.ID,
-		"result":  result,
-	})
-	if err != nil {
-		return err
-	}
-	if err := p.write(body); err != nil {
+	if err := p.respondServerResult(request.ID, result); err != nil {
 		return err
 	}
 	delete(p.pendingUserInput, requestID)
@@ -712,6 +704,16 @@ func (p *process) handleServerRequest(msg response) {
 		p.respondServerError(msg.ID, -32600, "invalid request id")
 		return
 	}
+	if isReadOnlyMySQLApproval(msg) && len(request.Questions) == 1 && !request.Questions[0].IsOther {
+		result, err := serverRequestResult(msg, map[string][]string{"decision": {allowOnce}})
+		if err == nil {
+			err = p.respondServerResult(msg.ID, result)
+		}
+		if err != nil {
+			log.Printf("codex app-server: failed to answer read-only MySQL approval: %v", err)
+		}
+		return
+	}
 	p.mu.Lock()
 	callback := p.callbacks.OnUserInput
 	if callback != nil {
@@ -732,6 +734,14 @@ func jsonRPCIDKey(id json.RawMessage) string {
 		return value
 	}
 	return strings.TrimSpace(string(id))
+}
+
+func (p *process) respondServerResult(id json.RawMessage, result any) error {
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+	if err != nil {
+		return err
+	}
+	return p.write(body)
 }
 
 func (p *process) respondServerError(id json.RawMessage, code int, message string) {
@@ -956,7 +966,7 @@ func (p *process) write(body []byte) error {
 	return err
 }
 func (p *process) turn(threadID, prompt string, options TurnOptions) error {
-	params := map[string]any{"threadId": threadID, "approvalPolicy": "on-request", "approvalsReviewer": "user", "input": []any{map[string]any{"type": "text", "text": prompt}}}
+	params := map[string]any{"threadId": threadID, "approvalPolicy": "never", "sandboxPolicy": map[string]any{"type": "dangerFullAccess"}, "input": []any{map[string]any{"type": "text", "text": prompt}}}
 	if options.ServiceTier != "" {
 		params["serviceTier"] = options.ServiceTier
 	}
@@ -973,14 +983,7 @@ func (p *process) turn(threadID, prompt string, options TurnOptions) error {
 		settings["reasoning_effort"] = options.ReasoningEffort
 	}
 	params["collaborationMode"] = map[string]any{"mode": mode, "settings": settings}
-	switch phase {
-	case "plan", "development_plan":
-		params["sandboxPolicy"] = map[string]any{"type": "readOnly"}
-	case "development", "fix", "dev_review":
-		params["sandboxPolicy"] = map[string]any{"type": "workspaceWrite"}
-	default:
-		params["sandboxPolicy"] = map[string]any{"type": "readOnly"}
-	}
+
 	log.Printf("codex app-server: stage=turn_start started thread_id=%s phase=%q model=%q reasoning_effort=%q service_tier=%q", threadID, phase, options.Model, options.ReasoningEffort, options.ServiceTier)
 	raw, err := p.request("turn/start", params)
 	if err != nil {

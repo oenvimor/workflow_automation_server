@@ -42,3 +42,20 @@ func TestStepFromItem(t *testing.T) {
 		})
 	}
 }
+
+func TestExecutionStepDetails(t *testing.T) {
+	shell, ok := stepFromItem(json.RawMessage(`{"id":"shell","type":"commandExecution","command":"printf hello","aggregatedOutput":"hello\n","exitCode":0}`), true)
+	if !ok || shell.Command != "printf hello" || shell.Output != "hello\n" || shell.ExitCode == nil || *shell.ExitCode != 0 {
+		t.Fatalf("missing shell details: %+v", shell)
+	}
+
+	mcp, ok := stepFromItem(json.RawMessage(`{"id":"mcp","type":"mcpToolCall","server":"talkin_mysql","tool":"query_database","arguments":{"sql":"SELECT 1"},"result":{"structuredContent":{"id":2049098675560648717}},"error":{"message":"timeout"},"status":"failed"}`), true)
+	if !ok || mcp.Arguments != `{"sql":"SELECT 1"}` || !strings.Contains(mcp.Output, "2049098675560648717") || mcp.Error != `{"message":"timeout"}` || mcp.Status != "failed" {
+		t.Fatalf("missing MCP details: %+v", mcp)
+	}
+
+	dynamic, ok := stepFromItem(json.RawMessage(`{"id":"dynamic","type":"dynamicToolCall","namespace":"tools","tool":"exec","arguments":{"cmd":"pwd"},"contentItems":[{"type":"inputText","text":"/tmp"}],"success":true}`), true)
+	if !ok || dynamic.Label != "调用工具：tools/exec" || !strings.Contains(dynamic.Output, "/tmp") {
+		t.Fatalf("missing dynamic tool details: %+v", dynamic)
+	}
+}

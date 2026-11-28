@@ -29,7 +29,11 @@ func TestTurnSendsReasoningEffortWithCollaborationMode(t *testing.T) {
 		ID     string `json:"id"`
 		Method string `json:"method"`
 		Params struct {
-			ServiceTier       string `json:"serviceTier"`
+			ServiceTier    string `json:"serviceTier"`
+			ApprovalPolicy string `json:"approvalPolicy"`
+			SandboxPolicy  struct {
+				Type string `json:"type"`
+			} `json:"sandboxPolicy"`
 			CollaborationMode struct {
 				Mode     string            `json:"mode"`
 				Settings map[string]string `json:"settings"`
@@ -45,6 +49,9 @@ func TestTurnSendsReasoningEffortWithCollaborationMode(t *testing.T) {
 		waiter := p.waiters[request.ID]
 		delete(p.waiters, request.ID)
 		p.mu.Unlock()
+		if request.Params.ApprovalPolicy != "never" || request.Params.SandboxPolicy.Type != "dangerFullAccess" {
+			t.Errorf("unexpected access policy: %+v", request.Params)
+		}
 		waiter <- response{Result: json.RawMessage(`{}`)}
 		return len(body), nil
 	})

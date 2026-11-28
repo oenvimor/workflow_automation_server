@@ -202,10 +202,18 @@ func initialReleaseSteps() []map[string]any {
 }
 
 func (w *Workflow) Stop(ctx context.Context, id string) error {
+	run := w.conversationStreams.developmentRun(id)
+	run.mu.Lock()
+	defer run.mu.Unlock()
 	task, err := w.repo.GetTask(ctx, id)
 	if err != nil {
 		return err
 	}
+	if task.Phase == "development" && run.remaining > 0 && !codex.IsActive(task.CodexThreadID) {
+		run.remaining = 0
+		return w.repo.SetStatus(ctx, id, "paused")
+	}
+	run.remaining = 0
 	return codex.Cancel(task.CodexThreadID)
 }
 
@@ -231,7 +239,17 @@ func (w *Workflow) Conversation(ctx context.Context, id string) ([]codex.Message
 	if task.CodexThreadID == "" {
 		return []codex.Message{}, nil
 	}
-	return codex.Read(ctx, task.CodexThreadID)
+	messages, err := codex.Read(ctx, task.CodexThreadID)
+	if err != nil {
+		return nil, err
+	}
+	for i, message := range messages {
+		if message.Role == "user" && strings.HasSuffix(message.Text, userRequestHeader+developmentContinuationPrompt) {
+			messages[i].Role = "system"
+			messages[i].Text = "工作台自动续跑开发"
+		}
+	}
+	return messages, nil
 }
 func (w *Workflow) List(ctx context.Context) ([]domain.Task, error) {
 	tasks, err := w.repo.ListTasks(ctx)
@@ -272,10 +290,19 @@ func (w *Workflow) SubscribeConversation(ctx context.Context, id string) ([]Conv
 
 // SetArchived changes the workbench status without signaling Codex or interrupting its process.
 func (w *Workflow) SetArchived(ctx context.Context, id string, archived bool) error {
+	run := w.conversationStreams.developmentRun(id)
+	run.mu.Lock()
+	defer run.mu.Unlock()
 	if _, err := w.repo.GetTask(ctx, id); err != nil {
 		return err
 	}
-	return w.repo.SetArchived(ctx, id, archived)
+	if err := w.repo.SetArchived(ctx, id, archived); err != nil {
+		return err
+	}
+	if archived {
+		run.remaining = 0
+	}
+	return nil
 }
 
 func (w *Workflow) Send(ctx context.Context, id, message string, options codex.TurnOptions) error {
@@ -283,6 +310,9 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 	if message == "" {
 		return errors.New("指令不能为空")
 	}
+	run := w.conversationStreams.developmentRun(id)
+	run.mu.Lock()
+	defer run.mu.Unlock()
 	task, err := w.repo.GetTask(ctx, id)
 	if err != nil {
 		return err
@@ -326,7 +356,11 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 			return err
 		}
 	}
-	if err := codex.SendWithOptions(task.CodexThreadID, workflowPrompt(phase, message), w.callbacks(id), options); err != nil {
+	prompt := workflowPrompt(phase, message)
+	if phase == "development" {
+		prompt = developmentPrompt(task, message)
+	}
+	if err := codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options); err != nil {
 		if phase == "plan" {
 			w.conversationStreams.clearPlanTurn(id)
 		}
@@ -334,6 +368,9 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 			_ = w.repo.SetStatus(ctx, id, previousStatus)
 		}
 		return err
+	}
+	if phase == "development" {
+		run.remaining = maxDevelopmentContinuations
 	}
 	_ = w.repo.AppendEvent(ctx, id, "system", "用户向 Codex 提交了后续指令")
 	return nil
@@ -401,6 +438,9 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 		}
 		switch action.Action {
 		case "approve":
+			run := w.conversationStreams.developmentRun(id)
+			run.mu.Lock()
+			defer run.mu.Unlock()
 			result := copyMap(task.Result)
 			result["approvedPlan"] = result["summary"]
 			if err = w.repo.UpdateResult(ctx, id, result); err != nil {
@@ -409,12 +449,14 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			if err = w.repo.CompleteApproval(ctx, approval.ID, id, "approved", action.Comment, "development", "running"); err != nil {
 				return err
 			}
-			prompt := workflowPrompt("development", "已审核通过的方案如下，请立即开始实现。遇到无法自行确认且阻塞开发的问题时，通过结构化问答向用户获取信息，收到回答后继续实施：\n"+fmt.Sprint(result["summary"]))
+			task.Result = result
+			prompt := developmentPrompt(task, "请立即开始实现已审核方案。")
 			if err = codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options); err != nil {
 				_ = w.repo.SetStatus(ctx, id, "codex_error")
 				_ = w.repo.AppendEvent(ctx, id, "error", "方案已通过，启动 Codex 开发回合失败，可发送消息继续")
 				return err
 			}
+			run.remaining = maxDevelopmentContinuations
 			return nil
 		case "request_changes":
 			if action.Comment == "" {
@@ -671,6 +713,13 @@ func (w *Workflow) callbacks(taskID string) codex.Callbacks {
 					log.Printf("task workflow: task_id=%s stage=plan_output_history_read_failed err=%v", taskID, historyErr)
 				}
 			}
+			if turn.Phase == "development" && turn.Status == "completed" {
+				if _, ok := parseWorkflowEvent(turn.Text); !ok {
+					if streamed := w.conversationStreams.currentTurnText(taskID); streamed != "" {
+						turn.Text = streamed
+					}
+				}
+			}
 			event, hasEvent := parseWorkflowEvent(turn.Text)
 			readyPlan := err == nil && task.Phase == "plan" && turn.Phase != planQAPhase && turn.Status == "completed" && turn.Error == "" &&
 				hasEvent && event.Type == "plan_ready" && visibleWorkflowText(turn.Text) != ""
@@ -696,8 +745,11 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 	log.Printf("task workflow: task_id=%s stage=codex_turn_completed status=%s has_error=%t", taskID, turn.Status, turn.Error != "")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	run := w.conversationStreams.developmentRun(taskID)
+	run.mu.Lock()
+	defer run.mu.Unlock()
 	task, err := w.repo.GetTask(ctx, taskID)
-	if err != nil {
+	if err != nil || task.Status == "archived" || task.Status == "paused" {
 		return
 	}
 	if (task.Phase == "plan" || task.Phase == "plan_review") && (task.Approval != nil || task.Status == "waiting_approval") {
@@ -708,6 +760,7 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 		return
 	}
 	if turn.Error != "" || turn.Status != "completed" {
+		run.remaining = 0
 		if task.Phase == "plan" {
 			w.conversationStreams.clearPlanTurn(taskID)
 		}
@@ -764,8 +817,11 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			return
 		}
 		if task.Phase == "development" {
-			_ = w.repo.SetStatus(ctx, taskID, "waiting_user")
-			_ = w.repo.AppendEvent(ctx, taskID, "system", "开发尚未完成，可在会话中补充信息并继续")
+			if turn.Phase == "development" && task.Status == "running" {
+				w.continueDevelopment(ctx, task, run)
+			} else {
+				_ = w.repo.SetStatus(ctx, taskID, "waiting_user")
+			}
 			return
 		}
 		_ = w.repo.SetStatus(ctx, taskID, "needs_review")
@@ -805,12 +861,48 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			_ = w.repo.AppendEvent(ctx, taskID, "error", "创建方案审批记录失败："+err.Error())
 			w.persistenceFailure(ctx, taskID)
 		}
+	case "development_checkpoint":
+		if task.Phase != "development" || turn.Phase != "development" || task.Status != "running" {
+			w.invalidEvent(ctx, taskID)
+			return
+		}
+		summary, next := strings.TrimSpace(event.Summary), strings.TrimSpace(event.NextAction)
+		if summary != "" && next != "" {
+			result := copyMap(task.Result)
+			checks := make([]any, len(event.Checks))
+			for i, check := range event.Checks {
+				checks[i] = check
+			}
+			result["developmentCheckpoint"] = map[string]any{"summary": summary, "nextAction": next, "checks": checks}
+			if err := w.repo.UpdateResult(ctx, taskID, result); err != nil {
+				run.remaining = 0
+				log.Printf("save development checkpoint task_id=%s err=%v", taskID, err)
+				w.persistenceFailure(ctx, taskID)
+				return
+			}
+			task.Result = result
+		}
+		w.continueDevelopment(ctx, task, run)
+	case "development_blocked":
+		if task.Phase != "development" || turn.Phase != "development" {
+			w.invalidEvent(ctx, taskID)
+			return
+		}
+		if strings.TrimSpace(event.Summary) == "" || visibleWorkflowText(turn.Text) == "" {
+			w.continueDevelopment(ctx, task, run)
+			return
+		}
+		run.remaining = 0
+		_ = w.repo.SetStatus(ctx, taskID, "waiting_user")
+		_ = w.repo.AppendEvent(ctx, taskID, "system", "开发遇到阻塞，等待用户处理")
 	case "development_complete":
 		if task.Phase != "development" {
 			w.invalidEvent(ctx, taskID)
 			return
 		}
 		result := copyMap(task.Result)
+		run.remaining = 0
+		delete(result, "developmentCheckpoint")
 		result["developmentSummary"] = event.Summary
 		result["changes"] = event.Changes
 		if err = w.repo.UpdateResult(ctx, taskID, result); err != nil {
