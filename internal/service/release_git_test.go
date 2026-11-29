@@ -161,8 +161,8 @@ func TestTalkinReleaseStagesWholeTreeAndReturnsToFeature(t *testing.T) {
 	if got := run(remote, "show", "dev:new.txt"); got != "new file" {
 		t.Fatalf("untracked file missing: %s", got)
 	}
-	if got := run(remote, "log", "-1", "--format=%s", "feature"); got != "feat: release reviewed worktree" {
-		t.Fatalf("generated subject not committed: %s", got)
+	if got := run(remote, "log", "-1", "--format=%s", "feature"); got != "发布已审核改动" {
+		t.Fatalf("English subject was not replaced by the Chinese fallback: %s", got)
 	}
 	actions := strings.Join(progress, "|")
 	if !strings.Contains(actions, "切换到 dev|同步本地 dev|合入 dev|推送已合并的 dev|切回原开发分支 feature") {

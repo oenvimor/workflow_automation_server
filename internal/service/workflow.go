@@ -697,6 +697,7 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			if isDeploymentStep(step) {
 				return errors.New("请选择直接执行或带启动参数执行")
 			}
+			recordReleaseAttempt(result, []map[string]any{step})
 			if index == 0 {
 				// Existing tasks that stopped at Apifox can adopt the new SOP before any Git operation.
 				if len(steps) > 3 {
@@ -1283,13 +1284,38 @@ func (w *Workflow) savePlanForReview(ctx context.Context, task domain.Task, even
 }
 
 func (w *Workflow) beginRelease(ctx context.Context, task domain.Task, result map[string]any) error {
+	checks := []struct {
+		env   string
+		label string
+	}{
+		{"WORKFLOW_RELEASE_SQL_CHECK_CMD", "SQL 迁移"},
+		{"WORKFLOW_RELEASE_CONFIG_CHECK_CMD", "配置文件"},
+	}
+	for _, check := range checks {
+		command := strings.TrimSpace(os.Getenv(check.env))
+		if command == "" {
+			continue
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err := runReleaseCommand(checkCtx, task.RepositoryPath, command)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("发布前检查未通过：%s。请核对目标环境后重试", check.label)
+		}
+		if err := w.repo.AppendEvent(ctx, task.ID, "release", "发布前检查通过："+check.label); err != nil {
+			return err
+		}
+	}
 	delete(result, "postCompletionRevision")
+	archiveReleaseRound(result)
 	steps := initialReleaseSteps()
 	apiChange, _ := result["apiChange"].(bool)
 	if apiChange {
 		return w.startApifoxRelease(ctx, task, result, steps)
 	}
 	steps[0]["status"] = "skipped"
+	steps[0]["skipReason"] = "本次发布无接口变更"
+	steps[0]["finishedAt"] = time.Now().UTC().Format(time.RFC3339)
 	result["releaseSteps"] = steps
 	return w.beginGitRelease(ctx, task, result)
 }
@@ -1494,6 +1520,9 @@ func (w *Workflow) approveDeployment(ctx context.Context, task domain.Task, acti
 			if _, err := w.talkinTestServices(ctx, task, args); err != nil {
 				return err
 			}
+		}
+		if step["status"] == "failed" {
+			recordReleaseAttempt(result, []map[string]any{step})
 		}
 		result["deploymentApproved"] = true
 		if result["deploymentLogID"] == nil {

@@ -158,6 +158,7 @@ func (w *Workflow) deploymentRepairBranches(ctx context.Context, task domain.Tas
 
 func deploymentRepairReleaseResult(previous map[string]any) map[string]any {
 	result := copyMap(previous)
+	archiveReleaseRound(result)
 	for _, key := range []string{
 		"deploymentRepairPendingReview", "deploymentRepairInstructions", "deploymentApproved", "releaseGitRepositories",
 		"releaseConflict", "releaseBuildComplete", "talkinTestRolloutComplete", "report",

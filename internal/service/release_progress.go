@@ -16,6 +16,61 @@ type releaseProgress struct {
 	Status string `json:"status"`
 }
 
+// recordReleaseAttempt keeps the last state of a stage before a retry replaces it.
+func recordReleaseAttempt(result map[string]any, steps []map[string]any) {
+	history := releaseValue[[]map[string]any](result["releaseAttempts"])
+	for _, step := range steps {
+		switch step["status"] {
+		case "success", "failed", "skipped":
+			history = append(history, copyMap(step))
+		}
+	}
+	if len(history) > 0 {
+		result["releaseAttempts"] = history
+	}
+}
+
+type releaseRound struct {
+	Steps        []map[string]any `json:"releaseSteps"`
+	Attempts     any              `json:"releaseAttempts,omitempty"`
+	Repositories any              `json:"releaseGitRepositories,omitempty"`
+	LogID        string           `json:"deploymentLogID,omitempty"`
+	Status       string           `json:"releaseStatus,omitempty"`
+	FinishedAt   string           `json:"finishedAt"`
+}
+
+func archiveReleaseRound(result map[string]any) {
+	report, _ := result["report"].(map[string]any)
+	steps := releaseValue[[]map[string]any](result["releaseSteps"])
+	if len(steps) == 0 {
+		steps = releaseValue[[]map[string]any](report["releaseSteps"])
+	}
+	hasActivity := false
+	for _, step := range steps {
+		if step["status"] != "pending" {
+			hasActivity = true
+			break
+		}
+	}
+	if !hasActivity {
+		return
+	}
+	logID, _ := result["deploymentLogID"].(string)
+	status, _ := result["releaseStatus"].(string)
+	finishedAt, _ := report["completedAt"].(string)
+	if finishedAt == "" {
+		finishedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	rounds := releaseValue[[]releaseRound](result["releaseRounds"])
+	result["releaseRounds"] = append(rounds, releaseRound{
+		Steps: steps, Attempts: result["releaseAttempts"], Repositories: result["releaseGitRepositories"],
+		LogID: logID, Status: status, FinishedAt: finishedAt,
+	})
+	delete(result, "releaseAttempts")
+	delete(result, "deploymentLogID")
+	result["releaseSteps"] = initialReleaseSteps()
+}
+
 func saveReleaseProgress(step map[string]any, progress []releaseProgress) {
 	if len(progress) > 40 {
 		progress = progress[len(progress)-40:]

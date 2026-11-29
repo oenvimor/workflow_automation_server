@@ -55,6 +55,7 @@ npm run dev
 - 工作流事件使用 Codex 回复中的结构化 `WORKFLOW_EVENT` 行推进。Plan 与开发审核阶段允许普通对话；自动阶段无事件时暂停，不自动放行。
 - Apifox 更新由 Codex 会话使用本机 Apifox CLI 执行。工作台在 CLI 更新并回读验证后接收结构化成功事件。发布环境需预先安装并登录 CLI。
 - Talkin 发布覆盖任务目录内的 `talkin_buddy` 和 `talkingo`。程序逐仓库执行 `git add .`，由只读 Codex CLI 根据暂存差异生成提交标题，再提交并推送开发分支、切换到 `dev`、合并、推送和切回原分支。远程开发分支前进时尝试 rebase。合并 `dev` 时发生冲突会停在审核步骤，用户确认后由 Codex 按意见修改冲突文件，程序验证并继续推送。其他仓库仍按任务文件清单在独立工作区发布。
+- 发布前可用 `WORKFLOW_RELEASE_SQL_CHECK_CMD` 和 `WORKFLOW_RELEASE_CONFIG_CHECK_CMD` 配置只读检查，分别校验目标环境中的迁移结果和服务配置。命令为 JSON 字符串数组，从任务仓库目录执行，每项限时 30 秒。已配置的检查失败会保留当前审核阶段，通过后才会开始 Apifox 或 Git 步骤。
 - 构建与部署通过 `WORKFLOW_RELEASE_DEPLOY_CMD` 执行，可选的 `WORKFLOW_RELEASE_BUILD_CMD` 先执行一次独立构建。命令配置为 JSON 字符串数组，程序直接执行，不经过 shell。表单中填写的部署启动参数按原参数边界追加给部署命令。部署脚本负责把参数传递给服务并在 rollout 检查结束后返回。
 - 已执行旧版 Git 节点的历史任务继续使用原有命令配置和步骤记录。
 

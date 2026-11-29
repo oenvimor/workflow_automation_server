@@ -151,6 +151,7 @@ func developmentRevisionResult(task domain.Task, summary string) map[string]any 
 	result["developmentRevision"] = summary
 	delete(result, "developmentCheckpoint")
 	if task.Phase == "done" {
+		archiveReleaseRound(result)
 		for _, key := range []string{
 			"deploymentRepairPendingReview", "deploymentRepairReviewSkipped", "deploymentRepairInstructions", "deploymentRepairServices",
 			"deploymentApproved", "deploymentArgs", "releaseStatus", "releaseGitRepositories", "releaseConflict",

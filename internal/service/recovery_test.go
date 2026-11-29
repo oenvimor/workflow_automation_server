@@ -254,10 +254,13 @@ func TestManuallySkippingLastReleaseStepCompletesTask(t *testing.T) {
 }
 
 func TestCompletedTaskReopensOnlyForAnExplicitRevisionEvent(t *testing.T) {
+	steps := initialReleaseSteps()
+	steps[0]["status"], steps[1]["status"], steps[2]["status"] = "skipped", "success", "success"
+	steps[2]["output"] = "部署日志"
 	task := domain.Task{Phase: "done", Status: "completed", Result: map[string]any{
 		"deploymentRepairReviewSkipped": true, "deploymentArgs": []string{"system-tag-backfill"},
 		"releaseGitRepositories": []string{"old"}, "releaseStatus": "success",
-		"deploymentLogID": "log", "apiChange": true,
+		"deploymentLogID": "log", "apiChange": true, "releaseSteps": steps,
 	}}
 	prose := codex.TurnResult{Phase: completedQAPhase, Status: "completed", Text: "这里是排查说明。"}
 	if summary := completedRevisionRequest(task, prose); summary != "" {
@@ -278,7 +281,12 @@ func TestCompletedTaskReopensOnlyForAnExplicitRevisionEvent(t *testing.T) {
 			t.Fatalf("reopened development reused old release state: %s", key)
 		}
 	}
-	if result["postCompletionRevision"] != true || result["apiChange"] != false || result["deploymentLogID"] != "log" {
+	if result["postCompletionRevision"] != true || result["apiChange"] != false || result["deploymentLogID"] != nil {
 		t.Fatalf("unexpected new development result: %+v", result)
+	}
+	archiveReleaseRound(result)
+	rounds := releaseValue[[]releaseRound](result["releaseRounds"])
+	if len(rounds) != 1 || rounds[0].LogID != "log" || len(rounds[0].Steps) != 3 || rounds[0].Steps[2]["output"] != "部署日志" {
+		t.Fatalf("unexpected archived release rounds: %+v", rounds)
 	}
 }

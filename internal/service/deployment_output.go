@@ -45,7 +45,19 @@ func (w *Workflow) OpenDeploymentLog(ctx context.Context, taskID, logID string) 
 	if err != nil {
 		return nil, err
 	}
-	if logID == "" || task.Result["deploymentLogID"] != logID {
+	if logID == "" {
+		return nil, os.ErrNotExist
+	}
+	allowed := task.Result["deploymentLogID"] == logID
+	if !allowed {
+		for _, round := range releaseValue[[]releaseRound](task.Result["releaseRounds"]) {
+			if round.LogID == logID {
+				allowed = true
+				break
+			}
+		}
+	}
+	if !allowed {
 		return nil, os.ErrNotExist
 	}
 	path, err := deploymentLogPath(logID)

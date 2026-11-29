@@ -590,7 +590,15 @@ func newProcess() (*process, error) {
 		return nil, fmt.Errorf("找不到 Codex 可执行文件 %q", bin)
 	}
 	log.Printf("codex app-server: stage=resolve_binary complete path=%q", path)
-	cmd := exec.Command(path, "--enable", "default_mode_request_user_input", "app-server", "--stdio")
+	args := []string{"--enable", "default_mode_request_user_input"}
+	if catalog := strings.TrimSpace(os.Getenv("WORKFLOW_CODEX_MODEL_CATALOG")); catalog != "" {
+		encoded, err := json.Marshal(catalog)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "-c", "model_catalog_json="+string(encoded))
+	}
+	cmd := exec.Command(path, append(args, "app-server", "--stdio")...)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		log.Printf("codex app-server: stage=stdin_pipe failed err=%v", err)
