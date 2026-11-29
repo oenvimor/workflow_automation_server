@@ -18,6 +18,7 @@ func New(workflow *controller.Workflow) http.Handler {
 	mux.HandleFunc("GET /api/tasks", workflow.ListTasks)
 	mux.HandleFunc("POST /api/tasks", workflow.CreateTask)
 	mux.HandleFunc("GET /api/tasks/{id}", workflow.GetTask)
+	mux.HandleFunc("GET /api/tasks/{id}/deployment-logs/{log}", workflow.DeploymentLog)
 	mux.HandleFunc("GET /api/tasks/{id}/conversation", workflow.Conversation)
 	mux.HandleFunc("GET /api/tasks/{id}/conversation/events", workflow.ConversationEvents)
 	mux.HandleFunc("POST /api/tasks/{id}/messages", workflow.SendMessage)

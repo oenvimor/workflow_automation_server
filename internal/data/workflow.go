@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"encoding/json"
 	"workflow-automation/internal/domain"
 )
 
@@ -14,6 +15,7 @@ type WorkflowStore interface {
 	SetSession(context.Context, string, string) error
 	SetStatus(context.Context, string, string) error
 	SetPhase(context.Context, string, string, string) error
+	SetPhaseAndResult(context.Context, string, string, string, map[string]any) error
 	SetArchived(context.Context, string, bool) error
 	AppendEvent(context.Context, string, string, string) error
 	CreateApproval(context.Context, domain.Approval, map[string]any, string) error
@@ -21,4 +23,5 @@ type WorkflowStore interface {
 	ResolveApproval(context.Context, string, string, string) error
 	CompleteApproval(context.Context, string, string, string, string, string, string) error
 	UpdateResult(context.Context, string, map[string]any) error
+	SaveMissingApifoxOverview(context.Context, string, int, string, json.RawMessage) error
 }

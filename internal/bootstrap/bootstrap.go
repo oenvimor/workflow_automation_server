@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"time"
 
@@ -21,6 +22,9 @@ func NewHandler(db *gorm.DB) (http.Handler, error) {
 	defer cancel()
 	if err := workflowService.RecoverPausedTasks(ctx); err != nil {
 		return nil, fmt.Errorf("recover paused tasks: %w", err)
+	}
+	if err := workflowService.BackfillApifoxOverviews(ctx); err != nil {
+		log.Printf("backfill Apifox overviews: %v", err)
 	}
 	workflowController := controller.NewWorkflow(workflowService)
 	return route.New(workflowController), nil

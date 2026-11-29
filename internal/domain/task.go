@@ -29,26 +29,41 @@ type Risk struct {
 	Comment    string `json:"comment,omitempty"`
 }
 type Task struct {
-	ID                     string         `json:"id"`
-	Title                  string         `json:"title"`
-	RepositoryPath         string         `json:"repositoryPath"`
-	Description            string         `json:"description"`
-	ImplementationApproach string         `json:"implementationApproach"`
-	Phase                  string         `json:"phase"`
-	Status                 string         `json:"status"`
-	CodexThreadID          string         `json:"codexThreadId,omitempty"`
-	CodexActive            bool           `json:"codexActive"`
-	Result                 map[string]any `json:"result"`
-	Approval               *Approval      `json:"approval,omitempty"`
-	Events                 []Event        `json:"events"`
-	ArchivedAt             *time.Time     `json:"archivedAt,omitempty"`
-	CreatedAt              time.Time      `json:"createdAt"`
-	UpdatedAt              time.Time      `json:"updatedAt"`
+	ID                     string             `json:"id"`
+	Title                  string             `json:"title"`
+	RepositoryPath         string             `json:"repositoryPath"`
+	Description            string             `json:"description"`
+	ImplementationApproach string             `json:"implementationApproach"`
+	Phase                  string             `json:"phase"`
+	Status                 string             `json:"status"`
+	CodexThreadID          string             `json:"codexThreadId,omitempty"`
+	CodexActive            bool               `json:"codexActive"`
+	Result                 map[string]any     `json:"result"`
+	DeploymentFailure      *DeploymentFailure `json:"deploymentFailure,omitempty"`
+	Approval               *Approval          `json:"approval,omitempty"`
+	Events                 []Event            `json:"events"`
+	ArchivedAt             *time.Time         `json:"archivedAt,omitempty"`
+	CreatedAt              time.Time          `json:"createdAt"`
+	UpdatedAt              time.Time          `json:"updatedAt"`
 }
+type DeploymentFailure struct {
+	Reason     string `json:"reason"`
+	Suggestion string `json:"suggestion,omitempty"`
+	Report     string `json:"report,omitempty"`
+}
+type RiskDecision struct {
+	RiskID  string `json:"riskId"`
+	Action  string `json:"action"`
+	Comment string `json:"comment"`
+}
+
 type ApprovalAction struct {
-	ApprovalID string `json:"approvalId,omitempty"`
-	Action     string `json:"action"`
-	Comment    string `json:"comment"`
-	RiskID     string `json:"riskId,omitempty"`
-	PlanReply  string `json:"planReply,omitempty"`
+	DeploymentArgs *[]string      `json:"deploymentArgs,omitempty"`
+	RiskDecisions  []RiskDecision `json:"riskDecisions,omitempty"`
+	ApprovalID     string         `json:"approvalId,omitempty"`
+	Action         string         `json:"action"`
+	Comment        string         `json:"comment"`
+	RiskID         string         `json:"riskId,omitempty"`
+	ReleaseStepID  string         `json:"releaseStepId,omitempty"`
+	PlanReply      string         `json:"planReply,omitempty"`
 }

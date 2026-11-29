@@ -53,8 +53,10 @@ npm run dev
 - MySQL 保存任务状态、审批意见、方案/Review/风险摘要、发布步骤结果及 Codex 会话 ID；不会保存会话正文、对话历史或上下文副本。页面需要展示对话时，按会话 ID 从 app-server 查询。升级时旧版 `user`/`codex` 事件正文会被摘要标记替代，保留事件记录和时间。
 - 工作流阶段为 `plan → development → dev_review → code_review → risk_review → release → done`。Plan 阶段使用 app-server Plan collaboration mode 和只读 sandbox；开发/整改使用 workspace-write sandbox，Review 使用只读 sandbox。
 - 工作流事件使用 Codex 回复中的结构化 `WORKFLOW_EVENT` 行推进。Plan 与开发审核阶段允许普通对话；自动阶段无事件时暂停，不自动放行。
-- Apifox 更新由 Codex 会话执行并等待结构化成功事件。其余发布步骤通过本机环境变量配置命令，按 JSON argv 数组直接执行，不经过 shell。缺少配置或执行失败时记录失败步骤并暂停后续操作。
-- 发布命令变量：`WORKFLOW_RELEASE_GIT_COMMIT_CMD`、`WORKFLOW_RELEASE_GIT_PUSH_CMD`、`WORKFLOW_RELEASE_GIT_MERGE_CMD`、`WORKFLOW_RELEASE_BUILD_CMD`、`WORKFLOW_RELEASE_DEPLOY_CMD`、`WORKFLOW_RELEASE_NOTIFY_CMD`。值需为 JSON 字符串数组，例如 `["git","push"]`。脚本凭证应由本机安全环境提供，命令输出不会写入工作流日志。
+- Apifox 更新由 Codex 会话使用本机 Apifox CLI 执行。工作台在 CLI 更新并回读验证后接收结构化成功事件。发布环境需预先安装并登录 CLI。
+- Talkin 发布覆盖任务目录内的 `talkin_buddy` 和 `talkingo`。程序逐仓库执行 `git add .`，由只读 Codex CLI 根据暂存差异生成提交标题，再提交并推送开发分支、切换到 `dev`、合并、推送和切回原分支。远程开发分支前进时尝试 rebase。合并 `dev` 时发生冲突会停在审核步骤，用户确认后由 Codex 按意见修改冲突文件，程序验证并继续推送。其他仓库仍按任务文件清单在独立工作区发布。
+- 构建与部署通过 `WORKFLOW_RELEASE_DEPLOY_CMD` 执行，可选的 `WORKFLOW_RELEASE_BUILD_CMD` 先执行一次独立构建。命令配置为 JSON 字符串数组，程序直接执行，不经过 shell。表单中填写的部署启动参数按原参数边界追加给部署命令。部署脚本负责把参数传递给服务并在 rollout 检查结束后返回。
+- 已执行旧版 Git 节点的历史任务继续使用原有命令配置和步骤记录。
 
 ## 任务源代码管理
 

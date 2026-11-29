@@ -71,10 +71,12 @@ type UserInputRequest struct {
 }
 
 type TurnOptions struct {
-	Mode            string `json:"mode,omitempty"`
-	Model           string `json:"model"`
-	ReasoningEffort string `json:"reasoningEffort,omitempty"`
-	ServiceTier     string `json:"serviceTier,omitempty"`
+	ReadOnly             bool   `json:"-"`
+	DiscussionFullAccess bool   `json:"-"`
+	Mode                 string `json:"mode,omitempty"`
+	Model                string `json:"model"`
+	ReasoningEffort      string `json:"reasoningEffort,omitempty"`
+	ServiceTier          string `json:"serviceTier,omitempty"`
 }
 type Message struct {
 	TurnID string `json:"turnId,omitempty"`
@@ -352,6 +354,7 @@ func SendWithOptions(threadID, prompt string, callbacks Callbacks, options TurnO
 	p.callbacks = callbacks
 	p.mu.Unlock()
 	next := p.turnOptions
+	next.ReadOnly = options.ReadOnly
 	if options.Model != "" && options.Model != next.Model {
 		next.Model = options.Model
 		next.ReasoningEffort = ""
@@ -980,6 +983,9 @@ func (p *process) write(body []byte) error {
 }
 func (p *process) turn(threadID, prompt string, options TurnOptions) error {
 	params := map[string]any{"threadId": threadID, "approvalPolicy": "never", "sandboxPolicy": map[string]any{"type": "dangerFullAccess"}, "input": []any{map[string]any{"type": "text", "text": prompt}}}
+	if options.ReadOnly {
+		params["sandboxPolicy"] = map[string]any{"type": "readOnly", "networkAccess": false}
+	}
 	if options.ServiceTier != "" {
 		params["serviceTier"] = options.ServiceTier
 	}

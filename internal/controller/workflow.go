@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"time"
 
 	"gorm.io/gorm"
@@ -16,6 +17,22 @@ import (
 
 type Workflow struct {
 	service *service.Workflow
+}
+
+func (c *Workflow) DeploymentLog(w http.ResponseWriter, r *http.Request) {
+	logFile, err := c.service.OpenDeploymentLog(r.Context(), r.PathValue("id"), r.PathValue("log"))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, gorm.ErrRecordNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, "无法读取部署日志", http.StatusInternalServerError)
+		return
+	}
+	defer logFile.Close()
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeContent(w, r, "deployment.log", time.Time{}, logFile)
 }
 
 func NewWorkflow(s *service.Workflow) *Workflow {
@@ -156,12 +173,14 @@ func (c *Workflow) ConversationEvents(w http.ResponseWriter, r *http.Request) {
 }
 func (c *Workflow) SendMessage(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Message string `json:"message"`
+		Message              string `json:"message"`
+		DiscussionFullAccess bool   `json:"discussionFullAccess"`
 		codex.TurnOptions
 	}
 	if !decode(w, r, &req) || !validateTurnOptions(w, req.TurnOptions) {
 		return
 	}
+	req.TurnOptions.DiscussionFullAccess = req.DiscussionFullAccess
 	if err := c.service.Send(r.Context(), r.PathValue("id"), req.Message, req.TurnOptions); err != nil {
 		writeError(w, 409, "codex_error", err.Error())
 		return

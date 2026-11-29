@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+if [ -f ./.env.release ]; then
+  . ./.env.release
+fi
+
 air_dir="$(go env GOBIN)"
 if [ -z "$air_dir" ]; then
   air_dir="$(go env GOPATH)/bin"

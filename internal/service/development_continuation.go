@@ -27,8 +27,14 @@ func developmentPrompt(task domain.Task, message string) string {
 	}
 	var state strings.Builder
 	fmt.Fprintf(&state, "\nTask context (verify against the working tree):\nRequirement: %s\nApproved plan:\n%s", task.Description, plan)
+	if repair, ok := task.Result["deploymentRepairInstructions"].(string); ok && repair != "" {
+		fmt.Fprintf(&state, "\nCurrent development scope is limited to repairing the failed deployment. Follow the user's approved repair instructions:\n%s\n", repair)
+	}
 	if revision, ok := task.Result["developmentRevision"].(string); ok && revision != "" {
 		fmt.Fprintf(&state, "\nLatest requested revision (takes precedence over conflicting parts of the plan):\n%s", revision)
+	}
+	if task.Result["postCompletionRevision"] == true {
+		state.WriteString("\nThis change reopens a completed task. Set apiChange in the development_complete event to true if this change requires API documentation updates.\n")
 	}
 	if checkpoint, ok := task.Result["developmentCheckpoint"].(map[string]any); ok {
 		fmt.Fprintf(&state, "\nPrevious checkpoint: %s\nSuggested next action: %s", checkpoint["summary"], checkpoint["nextAction"])
@@ -105,20 +111,16 @@ func (r *developmentRun) takeContinuation(snapshot string) (attempt int, progres
 }
 
 func (w *Workflow) beginDevelopmentRevision(ctx context.Context, task domain.Task, run *developmentRun, summary string) {
-	result := copyMap(task.Result)
-	result["developmentRevision"] = summary
-	delete(result, "developmentCheckpoint")
-	if err := w.repo.UpdateResult(ctx, task.ID, result); err != nil {
-		log.Printf("save development revision task_id=%s err=%v", task.ID, err)
-		w.persistenceFailure(ctx, task.ID)
-		return
-	}
-	if err := w.repo.SetPhase(ctx, task.ID, "development", "running"); err != nil {
+	result := developmentRevisionResult(task, summary)
+	if err := w.repo.SetPhaseAndResult(ctx, task.ID, "development", "running", result); err != nil {
 		log.Printf("reopen development task_id=%s err=%v", task.ID, err)
 		w.persistenceFailure(ctx, task.ID)
 		return
 	}
 	task.Result = result
+	if task.Phase == "done" {
+		w.publishReleaseRefresh(task.ID)
+	}
 	snapshot := w.developmentSnapshot(task.ID)
 	_ = w.repo.AppendEvent(ctx, task.ID, "system", "收到明确修改意见，重新进入开发")
 	if err := codex.Send(task.CodexThreadID, developmentPrompt(task, developmentRevisionPrompt), w.callbacks(task.ID)); err != nil {
@@ -131,6 +133,37 @@ func (w *Workflow) beginDevelopmentRevision(ctx context.Context, task domain.Tas
 		return
 	}
 	run.start(snapshot)
+}
+
+func completedRevisionRequest(task domain.Task, turn codex.TurnResult) string {
+	if task.Phase != "done" || !canDiscussRelease(task) || turn.Status != "completed" || turn.Error != "" {
+		return ""
+	}
+	event, ok := parseWorkflowEvent(turn.Text)
+	if !ok || event.Type != "development_revision_requested" {
+		return ""
+	}
+	return strings.TrimSpace(event.Summary)
+}
+
+func developmentRevisionResult(task domain.Task, summary string) map[string]any {
+	result := copyMap(task.Result)
+	result["developmentRevision"] = summary
+	delete(result, "developmentCheckpoint")
+	if task.Phase == "done" {
+		for _, key := range []string{
+			"deploymentRepairPendingReview", "deploymentRepairReviewSkipped", "deploymentRepairInstructions", "deploymentRepairServices",
+			"deploymentApproved", "deploymentArgs", "releaseStatus", "releaseGitRepositories", "releaseConflict",
+			"releaseBuildComplete", "talkinTestRolloutComplete", "releaseChanges", "report", "fixSummary", "reviewSummary",
+			"changes", "checks", "risks",
+		} {
+			delete(result, key)
+		}
+		result["releaseSteps"] = initialReleaseSteps()
+		result["apiChange"] = false
+		result["postCompletionRevision"] = true
+	}
+	return result
 }
 
 func (w *Workflow) continueDevelopment(ctx context.Context, task domain.Task, run *developmentRun) {

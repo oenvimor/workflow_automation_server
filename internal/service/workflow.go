@@ -44,6 +44,37 @@ func (w *Workflow) RecoverPausedTasks(ctx context.Context) error {
 		return err
 	}
 	for _, task := range tasks {
+		if task.Status == "paused" && apifoxReleaseInProgress(task) && !codex.IsActive(task.CodexThreadID) {
+			if err := w.failApifoxRelease(ctx, task, "Codex 会话已终止，Apifox 文档更新中断"); err != nil {
+				return err
+			}
+			continue
+		}
+		if task.Phase == "release" && task.Status == "release_failed" && task.ArchivedAt == nil {
+			steps := releaseStepsFrom(task.Result["releaseSteps"])
+			if completedTalkinRolloutWithLegacyBackfillFailure(task, steps) {
+				result := copyMap(task.Result)
+				step := steps[2]
+				step["status"], step["activity"], step["error"] = "success", "构建与部署完成", ""
+				step["oneOffNotice"] = "本次回填曾返回错误，部署已完成，回填结果由用户验证"
+				finishReleaseActivity(step, "success")
+				appendDeploymentMilestone(step, step["oneOffNotice"].(string))
+				if err := w.completeRelease(ctx, task, result, steps); err != nil {
+					return err
+				}
+				continue
+			}
+			for index, step := range steps {
+				if step["id"] != "deploy" || step["status"] != "failed" ||
+					step["error"] != "缺少本机部署配置：WORKFLOW_RELEASE_DEPLOY_CMD" || step["executionRequested"] == true {
+					continue
+				}
+				if err := w.waitForDeployment(ctx, task.ID, copyMap(task.Result), steps, index); err != nil {
+					return err
+				}
+				break
+			}
+		}
 		if task.Status != "running" || task.Phase == "release" || task.Phase == "done" || codex.IsActive(task.CodexThreadID) {
 			continue
 		}
@@ -192,8 +223,8 @@ func initialPlanContext(requirement, approach string) string {
 }
 
 func initialReleaseSteps() []map[string]any {
-	ids := []string{"update_apifox", "git_commit", "git_push", "git_merge", "build", "deploy", "notify"}
-	names := []string{"更新 Apifox 文档", "Git 提交", "Git 推送", "Git 合并", "构建", "部署", "钉钉通知"}
+	ids := []string{"update_apifox", "git", "deploy"}
+	names := []string{"更新 Apifox 文档", "Git 命令执行", "构建与部署"}
 	out := make([]map[string]any, 0, len(ids))
 	for i, id := range ids {
 		out = append(out, map[string]any{"id": id, "name": names[i], "status": "pending", "startedAt": nil, "finishedAt": nil, "error": ""})
@@ -218,6 +249,9 @@ func (w *Workflow) Stop(ctx context.Context, id string) error {
 }
 
 func (w *Workflow) ReleaseSessionLock(ctx context.Context, id string) error {
+	run := w.conversationStreams.developmentRun(id)
+	run.mu.Lock()
+	defer run.mu.Unlock()
 	task, err := w.repo.GetTask(ctx, id)
 	if err != nil {
 		return err
@@ -228,7 +262,13 @@ func (w *Workflow) ReleaseSessionLock(ctx context.Context, id string) error {
 	if codex.IsActive(task.CodexThreadID) {
 		return errors.New("Codex 正在执行，暂时不能释放会话写入锁")
 	}
-	return codex.ReleaseThread(task.CodexThreadID)
+	if err := codex.ReleaseThread(task.CodexThreadID); err != nil {
+		return err
+	}
+	if apifoxReleaseInProgress(task) {
+		return w.failApifoxRelease(ctx, task, "Codex 会话已关闭，Apifox 文档更新中断")
+	}
+	return nil
 }
 
 func (w *Workflow) Conversation(ctx context.Context, id string) ([]codex.Message, error) {
@@ -260,6 +300,17 @@ func (w *Workflow) List(ctx context.Context) ([]domain.Task, error) {
 }
 func (w *Workflow) Get(ctx context.Context, id string) (domain.Task, error) {
 	task, err := w.repo.GetTask(ctx, id)
+	task.DeploymentFailure = deploymentFailure(task)
+	if (task.Phase == "release" || task.Phase == "done") && task.Result["deploymentLogID"] == nil {
+		steps := releaseStepsFrom(task.Result["releaseSteps"])
+		for _, step := range steps {
+			output, _ := step["output"].(string)
+			if isDeploymentStep(step) && output != "" && step["outputMilestones"] == nil {
+				recordDeploymentMilestones(step, output)
+				task.Result["releaseSteps"] = steps
+			}
+		}
+	}
 	return withExecutionState(task), err
 }
 
@@ -268,8 +319,14 @@ func withExecutionState(task domain.Task) domain.Task {
 	return normalizeExecutionState(task)
 }
 
+func canDiscussRelease(task domain.Task) bool {
+	return task.ArchivedAt == nil &&
+		((task.Phase == "release" && (task.Status == "waiting_user" || task.Status == "release_failed")) ||
+			(task.Phase == "done" && task.Status == "completed"))
+}
+
 func normalizeExecutionState(task domain.Task) domain.Task {
-	if task.CodexActive && task.Status != "archived" && task.ArchivedAt == nil && task.Status != "persistence_error" && task.Approval == nil && task.Status != "waiting_approval" {
+	if task.CodexActive && !canDiscussRelease(task) && task.Status != "archived" && task.ArchivedAt == nil && task.Status != "persistence_error" && task.Approval == nil && task.Status != "waiting_approval" {
 		task.Status = "running"
 	}
 	return task
@@ -321,6 +378,9 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 		return errors.New("任务已归档，请先恢复后再发送指令")
 	}
 	phase := task.Phase
+	if options.DiscussionFullAccess && !canDiscussRelease(task) {
+		return errors.New("仅可在等待发布、发布失败或已完成的任务中为本轮问答开启完全访问")
+	}
 	inPlan := phase == "plan" || phase == "plan_review"
 	if options.Mode != "" && options.Mode != "plan" && options.Mode != "default" {
 		return errors.New("工作模式仅支持 Plan 或默认问答")
@@ -344,8 +404,26 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 	if task.CodexThreadID == "" {
 		return errors.New("任务没有可继续的 Codex 会话")
 	}
-	if phase != "plan" && phase != planQAPhase && phase != "development" && phase != developmentPlanPhase && phase != "dev_review" {
-		return errors.New("当前阶段不接受普通消息；可在方案讨论、开发和开发结果审核阶段发送引导")
+	if phase == "release" || phase == "done" {
+		if !canDiscussRelease(task) || codex.IsActive(task.CodexThreadID) {
+			return errors.New("发布步骤或 Codex 正在执行，请等待后再发送消息")
+		}
+		options.ReadOnly = !options.DiscussionFullAccess
+		callbacks := w.callbacks(id)
+		callbacks.OnTurnStarted = func() {
+			w.conversationStreams.publish(id, ConversationUpdate{Type: "turn_started"})
+		}
+		callbacks.OnExited = func() {
+			w.conversationStreams.publish(id, ConversationUpdate{Type: "process_exited", Text: "Codex 进程已退出，可再次发送问题"})
+		}
+		discussionPhase := releaseQAPhase
+		if phase == "done" {
+			discussionPhase = completedQAPhase
+		}
+		return codex.SendWithOptions(task.CodexThreadID, workflowPrompt(discussionPhase, message), callbacks, options)
+	}
+	if phase != "plan" && phase != planQAPhase && phase != "development" && phase != developmentPlanPhase && phase != "dev_review" && phase != "risk_review" {
+		return errors.New("当前阶段不接受普通消息；可在方案讨论、开发、开发结果审核和风险审核阶段发送消息")
 	}
 	if phase == "plan" {
 		w.conversationStreams.markPlanTurn(id)
@@ -386,7 +464,7 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 	}
 	action.Action = strings.TrimSpace(action.Action)
 	action.Comment = strings.TrimSpace(action.Comment)
-	if task.CodexThreadID == "" && action.Action != "confirm" {
+	if task.CodexThreadID == "" && action.Action != "confirm" && action.Action != "skip_release_step" {
 		return errors.New("任务没有可继续的 Codex 会话")
 	}
 	if task.Status == "archived" || task.ArchivedAt != nil {
@@ -484,15 +562,58 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 		if action.Action != "accept" {
 			return errors.New("开发结果审核阶段仅支持 accept 验收")
 		}
+		if task.Result["deploymentRepairPendingReview"] == true {
+			run := w.conversationStreams.developmentRun(id)
+			run.mu.Lock()
+			defer run.mu.Unlock()
+			task, err = w.repo.GetTask(ctx, id)
+			if err != nil {
+				return err
+			}
+			if task.Phase != "dev_review" || task.Status != "waiting_user" || task.ArchivedAt != nil || codex.IsActive(task.CodexThreadID) || task.Result["deploymentRepairPendingReview"] != true {
+				return errors.New("请等待部署修复开发结束后再验收发布")
+			}
+			return w.beginRelease(ctx, task, deploymentRepairReleaseResult(task.Result))
+		}
 		if err = w.repo.SetPhase(ctx, id, "code_review", "running"); err != nil {
 			return err
 		}
 		prompt := workflowPrompt("code_review", "请审查本任务当前代码差异。需求：\n"+task.Description)
 		return codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options)
 	case "risk_review":
+		run := w.conversationStreams.developmentRun(id)
+		run.mu.Lock()
+		defer run.mu.Unlock()
+		task, err = w.repo.GetTask(ctx, id)
+		if err != nil {
+			return err
+		}
+		if task.Phase != "risk_review" || task.Status == "archived" || task.ArchivedAt != nil {
+			return errors.New("任务已离开风险审核，请刷新后再操作")
+		}
+		if task.Status == "running" || codex.IsActive(task.CodexThreadID) {
+			return errors.New("请等待当前 Codex 回合结束后再处理风险")
+		}
 		result := copyMap(task.Result)
 		risks := risksFrom(result)
 		switch action.Action {
+		case "submit_risks":
+			fixes, err := applyRiskDecisions(risks, action.RiskDecisions)
+			if err != nil {
+				return err
+			}
+			result["risks"] = risks
+			if len(fixes) == 0 {
+				return w.repo.UpdateResult(ctx, id, result)
+			}
+			if err := w.repo.SetPhaseAndResult(ctx, id, "development", "running", result); err != nil {
+				return err
+			}
+			prompt := workflowPrompt("fix", "本轮风险整改意见：\n"+strings.Join(fixes, "\n\n"))
+			if err := codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options); err != nil {
+				return errors.Join(err, w.repo.SetPhaseAndResult(context.WithoutCancel(ctx), id, "risk_review", task.Status, task.Result))
+			}
+			return nil
 		case "accept", "fix":
 			if action.RiskID == "" {
 				return errors.New("请指定风险项")
@@ -534,52 +655,110 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 					return errors.New("仍有未接受或未完成整改的风险项")
 				}
 			}
-			if err = w.repo.SetPhase(ctx, id, "release", "running"); err != nil {
-				return err
-			}
 			return w.beginRelease(ctx, task, result)
 		default:
-			return errors.New("风险审核操作仅支持 accept、fix 或 confirm")
+			return errors.New("风险审核操作仅支持 submit_risks、accept、fix 或 confirm")
 		}
 	case "release":
+		run := w.conversationStreams.developmentRun(id)
+		run.mu.Lock()
+		defer run.mu.Unlock()
+		task, err = w.repo.GetTask(ctx, id)
+		if err != nil {
+			return err
+		}
+		if task.Phase != "release" || task.ArchivedAt != nil || codex.IsActive(task.CodexThreadID) {
+			return errors.New("任务当前无法执行发布操作")
+		}
+		if action.Action == "analyze_conflict" && task.Status == "waiting_user" {
+			return w.startReleaseConflictAnalysis(ctx, task)
+		}
+		if action.Action == "resolve_conflict" {
+			return w.startReleaseConflict(ctx, task, action.Comment)
+		}
+		if action.Action == "fix_deployment" {
+			return w.startDeploymentRepair(ctx, task, action.Comment, options, run)
+		}
+		if action.Action == "skip_release_step" {
+			return w.skipReleaseStep(ctx, task, strings.TrimSpace(action.ReleaseStepID))
+		}
+		if action.Action == "deploy_default" || action.Action == "deploy_with_args" {
+			return w.approveDeployment(ctx, task, action)
+		}
 		if action.Action != "retry" || task.Status != "release_failed" {
-			return errors.New("发布暂停时仅支持 retry")
+			return errors.New("发布暂停时仅支持重试失败步骤")
 		}
 		result := copyMap(task.Result)
 		steps := releaseStepsFrom(result["releaseSteps"])
-		failed := -1
-		for i := range steps {
-			if steps[i]["status"] == "failed" {
-				failed = i
-				break
+		for index, step := range steps {
+			if step["status"] != "failed" {
+				continue
 			}
-		}
-		if failed < 0 {
-			return errors.New("未找到失败的发布步骤")
-		}
-		steps[failed]["status"] = "pending"
-		steps[failed]["error"] = ""
-		steps[failed]["startedAt"] = nil
-		steps[failed]["finishedAt"] = nil
-		result["releaseSteps"] = steps
-		result["releaseStatus"] = "running"
-		if err = w.repo.UpdateResult(ctx, id, result); err != nil {
-			return err
-		}
-		if err = w.repo.SetStatus(ctx, id, "running"); err != nil {
-			return err
-		}
-		if failed == 0 {
-			if err = codex.Send(task.CodexThreadID, workflowPrompt("release_apifox", "工作台发布重试指令：\n"+fmt.Sprint(result["approvedPlan"])), w.callbacks(id)); err != nil {
-				return err
+			if isDeploymentStep(step) {
+				return errors.New("请选择直接执行或带启动参数执行")
 			}
-			return nil
+			if index == 0 {
+				// Existing tasks that stopped at Apifox can adopt the new SOP before any Git operation.
+				if len(steps) > 3 {
+					previous := steps
+					steps = initialReleaseSteps()
+					steps[0] = previous[0]
+				}
+				return w.startApifoxRelease(ctx, task, result, steps)
+			}
+			step["status"], step["error"] = "pending", ""
+			step["startedAt"], step["finishedAt"] = nil, nil
+			result["releaseSteps"] = steps
+			return w.beginGitRelease(ctx, task, result)
 		}
-		go w.executeConfiguredRelease(id)
-		return nil
+		return errors.New("未找到失败的发布步骤")
 	default:
 		return errors.New("当前阶段不需要审批操作")
 	}
+}
+
+func (w *Workflow) skipReleaseStep(ctx context.Context, task domain.Task, expectedID string) error {
+	if task.Status != "waiting_user" && task.Status != "release_failed" {
+		return errors.New("只有等待执行或失败的发布步骤可以手动跳过")
+	}
+	result := copyMap(task.Result)
+	steps := releaseStepsFrom(result["releaseSteps"])
+	for index, step := range steps {
+		if step["status"] == "success" || step["status"] == "skipped" {
+			continue
+		}
+		if expectedID == "" || step["id"] != expectedID || (step["status"] != "waiting_input" && step["status"] != "failed") {
+			break
+		}
+		if expectedID == "git" {
+			for _, repo := range releaseValue[[]releaseRepository](result["releaseGitRepositories"]) {
+				if repo.Worktree != "" {
+					return errors.New("请先处理 Git 的未完成操作，再跳过该步骤")
+				}
+			}
+		}
+		finishReleaseActivity(step, "skipped")
+		step["status"] = "skipped"
+		step["activity"] = "用户确认已手动处理"
+		step["finishedAt"] = time.Now().UTC().Format(time.RFC3339)
+		step["skipReason"] = "用户确认已手动处理"
+		delete(result, "deploymentApproved")
+		result["releaseSteps"] = steps
+		name := fmt.Sprint(step["name"])
+		for _, next := range steps[index+1:] {
+			if next["status"] != "success" && next["status"] != "skipped" {
+				if err := w.beginGitRelease(ctx, task, result); err != nil {
+					return err
+				}
+				return w.repo.AppendEvent(ctx, task.ID, "release", "用户确认手动处理，已跳过："+name)
+			}
+		}
+		if err := w.completeRelease(ctx, task, result, steps); err != nil {
+			return err
+		}
+		return w.repo.AppendEvent(ctx, task.ID, "release", "用户确认手动处理，已跳过："+name)
+	}
+	return errors.New("当前发布步骤已变化，请刷新任务后再确认")
 }
 
 func copyMap(m map[string]any) map[string]any {
@@ -595,6 +774,46 @@ func risksFrom(m map[string]any) []domain.Risk {
 	_ = json.Unmarshal(b, &out)
 	return out
 }
+func applyRiskDecisions(risks []domain.Risk, decisions []domain.RiskDecision) ([]string, error) {
+	pending := make(map[string]int)
+	for i, risk := range risks {
+		if risk.Status != "accepted" && risk.Status != "fixed" {
+			pending[risk.ID] = i
+		}
+	}
+	if len(decisions) == 0 {
+		return nil, errors.New("请填写整改意见或接受全部待处理风险")
+	}
+
+	var fixes []string
+	for _, decision := range decisions {
+		index, ok := pending[decision.RiskID]
+		if !ok {
+			return nil, errors.New("存在重复、已处理或不存在的风险项")
+		}
+		delete(pending, decision.RiskID)
+		risk := &risks[index]
+		comment := strings.TrimSpace(decision.Comment)
+		switch decision.Action {
+		case "accept":
+			risk.Status = "accepted"
+		case "fix":
+			if comment == "" {
+				return nil, fmt.Errorf("请填写「%s」的整改意见", risk.Title)
+			}
+			risk.Status = "fixing"
+			fixes = append(fixes, fmt.Sprintf("风险 %s：%s\n位置：%s\n影响：%s\n整改要求：%s", risk.ID, risk.Title, risk.Location, risk.Impact, comment))
+		default:
+			return nil, errors.New("请选择接受风险或要求整改")
+		}
+		risk.Comment = comment
+	}
+	if len(fixes) == 0 && len(pending) > 0 {
+		return nil, errors.New("请填写整改意见或接受全部待处理风险")
+	}
+	return fixes, nil
+}
+
 func riskTitle(rs []domain.Risk, id string) string {
 	for _, r := range rs {
 		if r.ID == id {
@@ -635,15 +854,30 @@ func (w *Workflow) callbacks(taskID string) codex.Callbacks {
 		OnExited: func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
+			run := w.conversationStreams.developmentRun(taskID)
+			run.mu.Lock()
+			defer run.mu.Unlock()
 			task, err := w.repo.GetTask(ctx, taskID)
 			if err != nil || codex.IsActive(task.CodexThreadID) {
 				return
 			}
-			if task.Status == "running" {
-				_ = w.repo.SetStatus(ctx, taskID, "paused")
+			message := "Codex 进程已退出，发送消息以恢复"
+			if apifoxReleaseInProgress(task) {
+				_ = w.failApifoxRelease(ctx, task, "Codex 会话已终止，Apifox 文档更新中断")
+				message = "Codex 会话已终止，可重试 Apifox 文档更新"
+			} else if task.Phase == "release" && task.Status == "running" && task.Result["releaseConflict"] != nil &&
+				releaseValue[releaseConflict](task.Result["releaseConflict"]).AnalysisStatus != "running" {
+				w.waitForReleaseConflict(ctx, task, "Codex 会话已终止，请核对冲突后再继续")
+				message = "Codex 会话已终止，可重新确认冲突处理意见"
+			} else if task.Phase != "release" {
+				if task.Status == "running" {
+					_ = w.repo.SetStatus(ctx, taskID, "paused")
+				}
+				_ = w.repo.AppendEvent(ctx, taskID, "system", message)
+			} else {
+				return
 			}
-			_ = w.repo.AppendEvent(ctx, taskID, "system", "Codex 进程已退出，发送消息以恢复")
-			w.conversationStreams.publish(taskID, ConversationUpdate{Type: "process_exited", Text: "Codex 进程已退出，发送消息以恢复"})
+			w.conversationStreams.publish(taskID, ConversationUpdate{Type: "process_exited", Text: message})
 		},
 		OnRestarting: func(restarting bool) {
 			w.conversationStreams.publish(taskID, ConversationUpdate{Type: "restarting", Restarting: restarting})
@@ -717,7 +951,7 @@ func (w *Workflow) callbacks(taskID string) codex.Callbacks {
 					log.Printf("task workflow: task_id=%s stage=plan_output_history_read_failed err=%v", taskID, historyErr)
 				}
 			}
-			if (turn.Phase == "development" || turn.Phase == "dev_review") && turn.Status == "completed" {
+			if (turn.Phase == "development" || turn.Phase == "dev_review" || turn.Phase == "risk_review" || turn.Phase == releaseApifoxPhase || turn.Phase == releaseConflictPhase || turn.Phase == completedQAPhase) && turn.Status == "completed" {
 				if _, ok := parseWorkflowEvent(turn.Text); !ok {
 					if streamed := w.conversationStreams.currentTurnText(taskID); streamed != "" {
 						turn.Text = streamed
@@ -746,6 +980,9 @@ func (w *Workflow) callbacks(taskID string) codex.Callbacks {
 }
 
 func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
+	if turn.Phase == releaseQAPhase {
+		return
+	}
 	log.Printf("task workflow: task_id=%s stage=codex_turn_completed status=%s has_error=%t", taskID, turn.Status, turn.Error != "")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -756,6 +993,12 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 	if err != nil || task.Status == "archived" || task.Status == "paused" {
 		return
 	}
+	if turn.Phase == completedQAPhase {
+		if summary := completedRevisionRequest(task, turn); summary != "" {
+			w.beginDevelopmentRevision(ctx, task, run, summary)
+		}
+		return
+	}
 	if (task.Phase == "plan" || task.Phase == "plan_review") && (task.Approval != nil || task.Status == "waiting_approval") {
 		return
 	}
@@ -763,7 +1006,15 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 		log.Printf("ignore earlier turn completion while new turn is active: task_id=%s", taskID)
 		return
 	}
+	if task.Phase == "release" && task.Status == "running" && turn.Phase == releaseConflictPhase {
+		w.finishReleaseConflict(ctx, task, turn)
+		return
+	}
 	if turn.Error != "" || turn.Status != "completed" {
+		if turn.Status == "interrupted" && apifoxReleaseInProgress(task) {
+			_ = w.failApifoxRelease(ctx, task, "Codex 会话已终止，Apifox 文档更新中断")
+			return
+		}
 		run.remaining = 0
 		if task.Phase == "plan" {
 			w.conversationStreams.clearPlanTurn(taskID)
@@ -801,7 +1052,7 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			w.failApifoxRelease(ctx, task, "Apifox 发布阶段未收到成功事件")
 			return
 		}
-		if task.Phase == "plan" || task.Phase == "dev_review" {
+		if task.Phase == "plan" || task.Phase == "dev_review" || task.Phase == "risk_review" {
 			if task.Phase == "plan" && w.conversationStreams.beginPlanContinuation(taskID) {
 				prompt := "请完成 Plan 讨论并给出方案。优先使用用户已提供的信息和合理、明确标注的假设，不要继续泛泛分析、只复述当前进度或承诺稍后调查；必要的仓库检查请现在完成。通常此时应在可见回复中写出完整开发方案（现状与依据、推荐设计、实施步骤、取舍和风险），并以 plan_ready 事件结束。只有缺少会改变方案的关键事实且无法安全作出假设时，才使用原生 request_user_input 提出具体问题。"
 				if sendErr := codex.Send(task.CodexThreadID, workflowPrompt("plan", prompt), w.callbacks(taskID)); sendErr != nil {
@@ -866,7 +1117,7 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			w.persistenceFailure(ctx, taskID)
 		}
 	case "development_revision_requested":
-		if task.Phase != "dev_review" || turn.Phase != "dev_review" {
+		if (task.Phase != "dev_review" && task.Phase != "risk_review") || turn.Phase != task.Phase {
 			w.invalidEvent(ctx, taskID)
 			return
 		}
@@ -921,6 +1172,10 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 		applyCompletedRevision(result, event.RevisedPlan)
 		result["developmentSummary"] = event.Summary
 		result["developmentReport"] = developmentReport(event)
+		if (result["deploymentRepairPendingReview"] == true || result["postCompletionRevision"] == true) && event.APIChange {
+			result["apiChange"] = true
+		}
+		recordReleaseChanges(result, event.Changes)
 		result["changes"] = event.Changes
 		if err = w.repo.UpdateResult(ctx, taskID, result); err != nil {
 			w.persistenceFailure(ctx, taskID)
@@ -963,12 +1218,13 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			return
 		}
 		result := copyMap(task.Result)
-		result["fixSummary"] = event.Summary
 		result["developmentSummary"] = event.Summary
 		result["developmentReport"] = developmentReport(event)
 		if event.Changes != nil {
+			recordReleaseChanges(result, event.Changes)
 			result["changes"] = event.Changes
 		}
+		result["fixSummary"] = event.Summary
 		risks := risksFrom(result)
 		for i := range risks {
 			if risks[i].Status == "fixing" {
@@ -985,23 +1241,24 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			return
 		}
 		_ = w.repo.AppendEvent(ctx, taskID, "system", "风险整改完成，返回开发结果审核")
-	case "apifox_updated":
-		if task.Phase != "release" {
+	case "apifox_failed", "apifox_updated":
+		result := copyMap(task.Result)
+		steps := releaseStepsFrom(result["releaseSteps"])
+		if task.Phase != "release" || turn.Phase != releaseApifoxPhase || len(steps) == 0 || steps[0]["status"] != "running" {
 			w.invalidEvent(ctx, taskID)
 			return
 		}
-		result := copyMap(task.Result)
-		steps := releaseStepsFrom(result["releaseSteps"])
-		if len(steps) > 0 {
-			steps[0]["status"] = "success"
-			steps[0]["finishedAt"] = time.Now().UTC().Format(time.RFC3339)
-		}
-		result["releaseSteps"] = steps
-		_ = w.repo.AppendEvent(ctx, taskID, "release", "Apifox 文档更新完成")
-		if err = w.repo.UpdateResult(ctx, taskID, result); err != nil {
-			w.persistenceFailure(ctx, taskID)
+		if event.Type == "apifox_failed" || strings.TrimSpace(event.Summary) == "" {
+			w.failApifoxRelease(ctx, task, "Apifox CLI 文档更新或回读验证未完成，请查看 Codex 会话")
 			return
 		}
+		finishReleaseActivity(steps[0], "success")
+		steps[0]["summary"] = event.Summary
+		steps[0]["endpoints"] = event.Endpoints
+		steps[0]["status"] = "success"
+		steps[0]["finishedAt"] = time.Now().UTC().Format(time.RFC3339)
+		result["releaseSteps"] = steps
+		_ = w.repo.AppendEvent(ctx, taskID, "release", "Apifox 文档已通过 CLI 更新并回读验证")
 		if err = w.beginGitRelease(ctx, task, result); err != nil {
 			w.persistenceFailure(ctx, taskID)
 		}
@@ -1026,41 +1283,44 @@ func (w *Workflow) savePlanForReview(ctx context.Context, task domain.Task, even
 }
 
 func (w *Workflow) beginRelease(ctx context.Context, task domain.Task, result map[string]any) error {
+	delete(result, "postCompletionRevision")
 	steps := initialReleaseSteps()
 	apiChange, _ := result["apiChange"].(bool)
 	if apiChange {
-		steps[0]["status"] = "running"
-		steps[0]["startedAt"] = time.Now().UTC().Format(time.RFC3339)
-		result["releaseSteps"] = steps
-		if err := w.repo.UpdateResult(ctx, task.ID, result); err != nil {
-			return err
-		}
-		if err := w.repo.SetStatus(ctx, task.ID, "running"); err != nil {
-			return err
-		}
-		if err := codex.Send(task.CodexThreadID, workflowPrompt("release_apifox", "工作台自动发布指令：\n"+fmt.Sprint(result["approvedPlan"])), w.callbacks(task.ID)); err != nil {
-			steps[0]["status"] = "failed"
-			steps[0]["error"] = "Codex Apifox MCP 调用失败：" + err.Error()
-			result["releaseSteps"] = steps
-			_ = w.repo.UpdateResult(ctx, task.ID, result)
-			_ = w.repo.SetStatus(ctx, task.ID, "release_failed")
-			return err
-		}
-		return w.repo.AppendEvent(ctx, task.ID, "release", "等待 Codex 返回 Apifox 文档更新结果")
+		return w.startApifoxRelease(ctx, task, result, steps)
 	}
 	steps[0]["status"] = "skipped"
 	result["releaseSteps"] = steps
 	return w.beginGitRelease(ctx, task, result)
 }
 
+func (w *Workflow) startApifoxRelease(ctx context.Context, task domain.Task, result map[string]any, steps []map[string]any) error {
+	steps[0]["status"] = "running"
+	steps[0]["error"] = ""
+	steps[0]["startedAt"] = time.Now().UTC().Format(time.RFC3339)
+	steps[0]["finishedAt"] = nil
+	steps[0]["activity"] = "等待 Apifox CLI 执行"
+	result["releaseSteps"] = steps
+	result["releaseStatus"] = "running"
+	if err := w.repo.SetPhaseAndResult(ctx, task.ID, "release", "running", result); err != nil {
+		return err
+	}
+	task.Result = result
+	prompt := workflowPrompt(releaseApifoxPhase, "工作台自动发布指令：请使用 Apifox CLI 更新本次改动涉及的接口文档，并回读验证。\n\n需求：\n"+task.Description+"\n\n已审核方案：\n"+fmt.Sprint(result["approvedPlan"]))
+	if err := codex.Send(task.CodexThreadID, prompt, w.apifoxReleaseCallbacks(task.ID)); err != nil {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		w.failApifoxRelease(saveCtx, task, "无法启动 Apifox CLI 文档更新回合")
+		return err
+	}
+	return w.repo.AppendEvent(ctx, task.ID, "release", "等待 Apifox CLI 文档更新和回读验证")
+}
+
 func (w *Workflow) beginGitRelease(ctx context.Context, task domain.Task, result map[string]any) error {
 	steps := releaseStepsFrom(result["releaseSteps"])
 	result["releaseSteps"] = steps
 	result["releaseStatus"] = "running"
-	if err := w.repo.UpdateResult(ctx, task.ID, result); err != nil {
-		return err
-	}
-	if err := w.repo.SetStatus(ctx, task.ID, "running"); err != nil {
+	if err := w.repo.SetPhaseAndResult(ctx, task.ID, "release", "running", result); err != nil {
 		return err
 	}
 	go w.executeConfiguredRelease(task.ID)
@@ -1083,6 +1343,15 @@ func (w *Workflow) executeConfiguredRelease(taskID string) {
 			continue
 		}
 		id, _ := step["id"].(string)
+		if isDeploymentStep(step) && result["deploymentApproved"] != true {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			err := w.waitForDeployment(ctx, taskID, result, steps, i)
+			cancel()
+			if err != nil {
+				log.Printf("save deployment wait state task_id=%s err=%v", taskID, err)
+			}
+			return
+		}
 		raw := strings.TrimSpace(os.Getenv(commands[id]))
 		step["status"] = "running"
 		step["startedAt"] = time.Now().UTC().Format(time.RFC3339)
@@ -1091,15 +1360,51 @@ func (w *Workflow) executeConfiguredRelease(taskID string) {
 			return
 		}
 		_ = w.appendReleaseEvent(taskID, "开始发布步骤："+fmt.Sprint(step["name"]))
-		if raw == "" {
-			step["status"] = "failed"
-			step["error"] = "缺少本机安全配置：" + commands[id]
-		} else if err := runReleaseCommand(context.Background(), task.RepositoryPath, raw); err != nil {
-			step["status"] = "failed"
-			step["error"] = "命令执行失败（详情未写入事件，避免泄露凭证）"
+		var operationErr error
+		switch {
+		case id == "git":
+			var waiting bool
+			waiting, operationErr = w.executeGitRelease(context.Background(), task, result, step)
+			if waiting {
+				task.Result = result
+				saveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := w.startReleaseConflictAnalysis(saveCtx, task); err != nil {
+					w.waitForReleaseConflict(saveCtx, task, "合入 dev 时发现冲突，可重试 Codex 分析")
+				}
+				return
+			}
+		case id == "deploy" && len(steps) == 3:
+			operationErr = w.buildAndDeploy(task, result, step)
+		case raw == "":
+			operationErr = errors.New("缺少本机安全配置：" + commands[id])
+		default:
+			var args []string
+			if id == "deploy" {
+				args = releaseValue[[]string](result["deploymentArgs"])
+			}
+			run := runReleaseCommand
+			if isDeploymentStep(step) || id == "notify" {
+				run = func(ctx context.Context, cwd, command string, args ...string) error {
+					return w.runDeploymentCommand(ctx, task.ID, result, step, cwd, command, args...)
+				}
+			}
+			if err := run(context.Background(), task.RepositoryPath, raw, args...); err != nil {
+				operationErr = errors.New("命令执行失败（详情未写入事件，避免泄露凭证）")
+			}
+		}
+		if operationErr != nil {
+			if isDeploymentStep(step) {
+				delete(result, "deploymentApproved")
+			}
+			finishReleaseActivity(step, "failed")
+			step["status"], step["error"] = "failed", operationErr.Error()
 		} else {
-			step["status"] = "success"
-			step["error"] = ""
+			if id == "deploy" {
+				delete(result, "deploymentApproved")
+			}
+			finishReleaseActivity(step, "success")
+			step["status"], step["error"] = "success", ""
 		}
 		step["finishedAt"] = time.Now().UTC().Format(time.RFC3339)
 		result["releaseSteps"] = steps
@@ -1108,6 +1413,7 @@ func (w *Workflow) executeConfiguredRelease(taskID string) {
 			_ = w.updateReleaseResult(taskID, result)
 			_ = w.repo.SetStatus(context.Background(), taskID, "release_failed")
 			_ = w.appendReleaseEvent(taskID, "发布步骤失败并已暂停："+fmt.Sprint(step["name"]))
+			w.publishReleaseRefresh(taskID)
 			return
 		}
 		if err := w.updateReleaseResult(taskID, result); err != nil {
@@ -1115,13 +1421,23 @@ func (w *Workflow) executeConfiguredRelease(taskID string) {
 		}
 		_ = w.appendReleaseEvent(taskID, "发布步骤完成："+fmt.Sprint(step["name"]))
 	}
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := w.completeRelease(ctx, task, result, steps); err != nil {
+		log.Printf("complete release task_id=%s err=%v", taskID, err)
+	}
+}
+
+func (w *Workflow) completeRelease(ctx context.Context, task domain.Task, result map[string]any, steps []map[string]any) error {
+	delete(result, "deploymentApproved")
+	result["releaseSteps"] = steps
 	result["releaseStatus"] = "success"
 	result["report"] = map[string]any{"requirement": task.Description, "approvedPlan": result["approvedPlan"], "developmentSummary": result["developmentSummary"], "changes": result["changes"], "checks": result["checks"], "reviewSummary": result["reviewSummary"], "risks": result["risks"], "releaseSteps": steps, "completedAt": time.Now().UTC().Format(time.RFC3339)}
-	if err := w.updateReleaseResult(taskID, result); err != nil {
-		return
+	if err := w.repo.SetPhaseAndResult(ctx, task.ID, "done", "completed", result); err != nil {
+		return err
 	}
-	_ = w.repo.SetPhase(context.Background(), taskID, "done", "completed")
-	_ = w.appendReleaseEvent(taskID, "发布步骤全部完成，任务报告已生成")
+	w.publishReleaseRefresh(task.ID)
+	return w.repo.AppendEvent(ctx, task.ID, "release", "发布步骤全部完成，任务报告已生成")
 }
 
 func (w *Workflow) updateReleaseResult(taskID string, result map[string]any) error {
@@ -1135,34 +1451,158 @@ func (w *Workflow) appendReleaseEvent(taskID, message string) error {
 	return w.repo.AppendEvent(ctx, taskID, "release", message)
 }
 
-func runReleaseCommand(ctx context.Context, cwd, raw string) error {
+func isDeploymentStep(step map[string]any) bool {
+	return step["id"] == "build" || step["id"] == "deploy"
+}
+
+func (w *Workflow) waitForDeployment(ctx context.Context, id string, result map[string]any, steps []map[string]any, index int) error {
+	step := steps[index]
+	step["status"], step["error"], step["activity"] = "waiting_input", "", "等待选择部署执行方式"
+	step["startedAt"], step["finishedAt"] = nil, nil
+	result["releaseSteps"] = steps
+	result["releaseStatus"] = "waiting_input"
+	return w.repo.SetPhaseAndResult(ctx, id, "release", "waiting_user", result)
+}
+
+func (w *Workflow) approveDeployment(ctx context.Context, task domain.Task, action domain.ApprovalAction) error {
+	if task.Status != "waiting_user" && task.Status != "release_failed" {
+		return errors.New("当前任务未在等待构建与部署")
+	}
+	result := copyMap(task.Result)
+	steps := releaseStepsFrom(result["releaseSteps"])
+	for _, step := range steps {
+		if step["status"] == "success" || step["status"] == "skipped" {
+			continue
+		}
+		if !isDeploymentStep(step) || (step["status"] != "waiting_input" && step["status"] != "failed") {
+			break
+		}
+		args := []string{}
+		if action.Action == "deploy_with_args" {
+			if action.DeploymentArgs == nil || len(*action.DeploymentArgs) == 0 || strings.TrimSpace((*action.DeploymentArgs)[0]) == "" {
+				return errors.New("请先填写启动命令或参数")
+			}
+			args = *action.DeploymentArgs
+		}
+		if err := applyDeploymentArgs(result, &args); err != nil {
+			return err
+		}
+		if strings.TrimSpace(os.Getenv("WORKFLOW_RELEASE_DEPLOY_CMD")) == "" {
+			if len(steps) != 3 || os.Getenv("WORKFLOW_TALKIN_TEST_SSH_HOST") == "" {
+				return errors.New("尚未配置部署命令 WORKFLOW_RELEASE_DEPLOY_CMD，任务仍在等待执行")
+			}
+			if _, err := w.talkinTestServices(ctx, task, args); err != nil {
+				return err
+			}
+		}
+		result["deploymentApproved"] = true
+		if result["deploymentLogID"] == nil {
+			result["deploymentLogID"] = uuid.NewString()
+		}
+		for _, deploymentStep := range steps {
+			if isDeploymentStep(deploymentStep) && deploymentStep["status"] != "success" {
+				delete(deploymentStep, "output")
+				delete(deploymentStep, "outputTruncated")
+				delete(deploymentStep, "outputMilestones")
+				delete(deploymentStep, "detailLogIncomplete")
+			}
+		}
+		step["executionRequested"] = true
+		step["status"], step["error"], step["activity"] = "pending", "", ""
+		step["startedAt"], step["finishedAt"] = nil, nil
+		result["releaseSteps"] = steps
+		return w.beginGitRelease(ctx, task, result)
+	}
+	return errors.New("请先完成前面的发布步骤")
+}
+
+func applyDeploymentArgs(result map[string]any, args *[]string) error {
+	if args == nil {
+		return nil
+	}
+	if len(*args) > 32 {
+		return errors.New("启动参数最多支持 32 项")
+	}
+	for _, arg := range *args {
+		if len(arg) > 2048 || strings.ContainsRune(arg, 0) {
+			return errors.New("启动参数过长或含非法字符")
+		}
+	}
+	result["deploymentArgs"] = *args
+	return nil
+}
+
+func (w *Workflow) buildAndDeploy(task domain.Task, result, step map[string]any) error {
+	deploy := strings.TrimSpace(os.Getenv("WORKFLOW_RELEASE_DEPLOY_CMD"))
+	if deploy == "" {
+		if host := os.Getenv("WORKFLOW_TALKIN_TEST_SSH_HOST"); host != "" {
+			return w.deployTalkinTest(task, result, step, host)
+		}
+		return errors.New("缺少本机部署配置：WORKFLOW_RELEASE_DEPLOY_CMD")
+	}
+	build := strings.TrimSpace(os.Getenv("WORKFLOW_RELEASE_BUILD_CMD"))
+	if build != "" && result["releaseBuildComplete"] != true {
+		setReleaseActivity(step, "构建")
+		if err := w.updateReleaseResult(task.ID, result); err != nil {
+			return err
+		}
+		if err := w.runDeploymentCommand(context.Background(), task.ID, result, step, task.RepositoryPath, build); err != nil {
+			return errors.New("构建命令执行失败")
+		}
+		result["releaseBuildComplete"] = true
+	}
+	setReleaseActivity(step, "部署并检查服务")
+	if err := w.updateReleaseResult(task.ID, result); err != nil {
+		return err
+	}
+	if err := w.runDeploymentCommand(context.Background(), task.ID, result, step, task.RepositoryPath, deploy, releaseValue[[]string](result["deploymentArgs"])...); err != nil {
+		return errors.New("部署命令执行失败，请检查启动参数和服务状态")
+	}
+	step["activity"] = "构建与部署完成"
+	return nil
+}
+
+func runReleaseCommand(ctx context.Context, cwd, raw string, extraArgs ...string) error {
+	return runReleaseCommandOutput(ctx, cwd, raw, io.Discard, extraArgs...)
+}
+
+func runReleaseCommandOutput(ctx context.Context, cwd, raw string, output io.Writer, extraArgs ...string) error {
 	var argv []string
 	if err := json.Unmarshal([]byte(raw), &argv); err != nil || len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
 		return errors.New("release command must be a JSON string array")
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, argv[0], argv[1:]...)
+	cmd := exec.CommandContext(cmdCtx, argv[0], append(argv[1:], extraArgs...)...)
 	cmd.Dir = cwd
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
+	cmd.Stdout = output
+	cmd.Stderr = output
 	return cmd.Run()
 }
 
-func (w *Workflow) failApifoxRelease(ctx context.Context, task domain.Task, message string) {
+func apifoxReleaseInProgress(task domain.Task) bool {
+	if task.Phase != "release" || task.ArchivedAt != nil || (task.Status != "running" && task.Status != "paused") {
+		return false
+	}
+	steps := releaseStepsFrom(task.Result["releaseSteps"])
+	return len(steps) > 0 && steps[0]["id"] == "update_apifox" && steps[0]["status"] == "running"
+}
+
+func (w *Workflow) failApifoxRelease(ctx context.Context, task domain.Task, message string) error {
 	result := copyMap(task.Result)
 	steps := releaseStepsFrom(result["releaseSteps"])
+	finishReleaseActivity(steps[0], "failed")
 	steps[0]["status"] = "failed"
 	steps[0]["error"] = message
 	steps[0]["finishedAt"] = time.Now().UTC().Format(time.RFC3339)
 	result["releaseSteps"] = steps
 	result["releaseStatus"] = "failed"
-	if err := w.repo.UpdateResult(ctx, task.ID, result); err != nil {
+	if err := w.repo.SetPhaseAndResult(ctx, task.ID, "release", "release_failed", result); err != nil {
 		w.persistenceFailure(ctx, task.ID)
-		return
+		return err
 	}
-	_ = w.repo.SetStatus(ctx, task.ID, "release_failed")
 	_ = w.repo.AppendEvent(ctx, task.ID, "release", message+"，后续发布步骤已暂停")
+	return nil
 }
 
 func (w *Workflow) invalidEvent(ctx context.Context, id string) {

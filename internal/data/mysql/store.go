@@ -2,7 +2,9 @@ package mysql
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -91,15 +93,19 @@ func (s *Store) SetSession(ctx context.Context, id, thread string) error {
 }
 
 func (s *Store) SetStatus(ctx context.Context, id, status string) error {
-	return s.updateTaskState(ctx, id, "", status)
+	return s.updateTaskState(ctx, id, "", status, nil)
 }
 
 func (s *Store) SetPhase(ctx context.Context, id, phase, status string) error {
-	return s.updateTaskState(ctx, id, phase, status)
+	return s.updateTaskState(ctx, id, phase, status, nil)
+}
+
+func (s *Store) SetPhaseAndResult(ctx context.Context, id, phase, status string, result map[string]any) error {
+	return s.updateTaskState(ctx, id, phase, status, result)
 }
 
 // updateTaskState keeps archived tasks visibly archived while tracking their underlying workflow status.
-func (s *Store) updateTaskState(ctx context.Context, id, phase, status string) error {
+func (s *Store) updateTaskState(ctx context.Context, id, phase, status string, result map[string]any) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var task taskRecord
 		if err := tx.Clauses(clause.Locking{
@@ -118,6 +124,12 @@ func (s *Store) updateTaskState(ctx context.Context, id, phase, status string) e
 			updates["archived_status"] = status
 		} else {
 			updates["status"] = status
+		}
+		if result != nil {
+			if err := tx.Model(&taskRecord{}).Where("id = ?", id).
+				Select("result_json").Updates(taskRecord{Result: result}).Error; err != nil {
+				return err
+			}
 		}
 		return tx.Model(&taskRecord{}).Where("id = ?", id).Updates(updates).Error
 	})
@@ -403,6 +415,14 @@ func (s *Store) UpdateResult(ctx context.Context, id string, result map[string]a
 		Result:    result,
 		UpdatedAt: time.Now().UTC(),
 	}).Error
+}
+
+func (s *Store) SaveMissingApifoxOverview(ctx context.Context, id string, index int, summary string, endpoints json.RawMessage) error {
+	path := fmt.Sprintf("$.releaseSteps[%d]", index)
+	return s.db.WithContext(ctx).Model(&taskRecord{}).
+		Where("id = ? AND JSON_UNQUOTE(JSON_EXTRACT(result_json, ?)) = ? AND JSON_UNQUOTE(JSON_EXTRACT(result_json, ?)) = ?", id, path+".id", "update_apifox", path+".status", "success").
+		Where("COALESCE(JSON_UNQUOTE(JSON_EXTRACT(result_json, ?)), '') IN ('', 'null')", path+".summary").
+		UpdateColumn("result_json", gorm.Expr("JSON_SET(result_json, ?, ?, ?, JSON_EXTRACT(?, '$'))", path+".summary", summary, path+".endpoints", string(endpoints))).Error
 }
 
 func taskRecordFromDomain(task domain.Task) taskRecord {

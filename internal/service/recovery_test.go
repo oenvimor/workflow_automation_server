@@ -20,6 +20,13 @@ func (s *recoveryStore) SetStatus(_ context.Context, id, status string) error {
 	s.statuses[id] = status
 	return nil
 }
+func (s *recoveryStore) SetPhaseAndResult(_ context.Context, id, phase, status string, result map[string]any) error {
+	s.statuses[id] = status
+	if s.task != nil && s.task.ID == id {
+		s.task.Phase, s.task.Status, s.task.Result = phase, status, result
+	}
+	return nil
+}
 func (s *recoveryStore) AppendEvent(context.Context, string, string, string) error { return nil }
 func (s *recoveryStore) GetTask(_ context.Context, id string) (domain.Task, error) {
 	if s.task != nil {
@@ -129,5 +136,149 @@ func TestDevelopmentPlanDiscussionDoesNotCompleteDevelopment(t *testing.T) {
 	})
 	if got := store.statuses["task"]; got != "waiting_user" {
 		t.Fatalf("stored status = %q, want waiting_user", got)
+	}
+}
+
+func TestTerminatedApifoxReleaseCanBeRetried(t *testing.T) {
+	for _, trigger := range []string{"startup", "process exit", "interrupted turn"} {
+		t.Run(trigger, func(t *testing.T) {
+			steps := initialReleaseSteps()
+			steps[0]["status"] = "running"
+			steps[0]["progress"] = []releaseProgress{{Label: "更新已有接口文档", Status: "running"}}
+			task := &domain.Task{ID: "task", Phase: "release", Status: "running", Result: map[string]any{"releaseSteps": steps}}
+			if trigger == "startup" {
+				task.Status = "paused"
+			}
+			store := &recoveryStore{statuses: map[string]string{}, task: task, tasks: []domain.Task{*task}}
+			workflow := New(store)
+			switch trigger {
+			case "startup":
+				if err := workflow.RecoverPausedTasks(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			case "process exit":
+				workflow.callbacks(task.ID).OnExited()
+			case "interrupted turn":
+				workflow.handleTurn(task.ID, codex.TurnResult{Phase: releaseApifoxPhase, Status: "interrupted"})
+			}
+			step := releaseStepsFrom(task.Result["releaseSteps"])[0]
+			if task.Status != "release_failed" || step["status"] != "failed" || step["finishedAt"] == nil {
+				t.Fatalf("unexpected release state: %s, %+v", task.Status, step)
+			}
+			if progress := releaseValue[[]releaseProgress](step["progress"]); len(progress) != 1 || progress[0].Status != "failed" {
+				t.Fatalf("unexpected Apifox progress: %+v", progress)
+			}
+		})
+	}
+}
+
+func TestReleaseWaitsForDeploymentChoice(t *testing.T) {
+	t.Setenv("WORKFLOW_RELEASE_DEPLOY_CMD", "")
+	steps := initialReleaseSteps()
+	steps[0]["status"], steps[1]["status"] = "success", "success"
+	task := &domain.Task{ID: "task", Phase: "release", Status: "running", Result: map[string]any{"releaseSteps": steps}}
+	store := &recoveryStore{statuses: map[string]string{}, task: task}
+	workflow := New(store)
+	workflow.executeConfiguredRelease(task.ID)
+	deploy := releaseStepsFrom(task.Result["releaseSteps"])[2]
+	if task.Status != "waiting_user" || deploy["status"] != "waiting_input" || deploy["error"] != "" {
+		t.Fatalf("unexpected deployment gate: %s, %+v", task.Status, deploy)
+	}
+	if err := workflow.approveDeployment(context.Background(), *task, domain.ApprovalAction{Action: "deploy_with_args"}); err == nil {
+		t.Fatal("parameterized deployment accepted without parameters")
+	}
+	if err := workflow.approveDeployment(context.Background(), *task, domain.ApprovalAction{Action: "deploy_default"}); err == nil {
+		t.Fatal("deployment accepted without a configured command")
+	}
+	if task.Status != "waiting_user" {
+		t.Fatalf("invalid input changed the task status: %s", task.Status)
+	}
+}
+
+func TestReleaseQAPreservesDeploymentGate(t *testing.T) {
+	task := &domain.Task{ID: "task", Phase: "release", Status: "waiting_user", CodexActive: true}
+	if !canDiscussRelease(*task) || normalizeExecutionState(*task).Status != "waiting_user" {
+		t.Fatal("release question must not change the visible deployment gate")
+	}
+	store := &recoveryStore{statuses: map[string]string{}, task: task}
+	w := New(store)
+	for _, status := range []string{"completed", "interrupted", "failed"} {
+		w.handleTurn(task.ID, codex.TurnResult{Phase: releaseQAPhase, Status: status, Text: "WORKFLOW_EVENT: {\"type\":\"apifox_updated\"}"})
+	}
+	if len(store.statuses) != 0 {
+		t.Fatalf("release question changed workflow state: %+v", store.statuses)
+	}
+	task.CodexThreadID, task.Status = "test-thread", "running"
+	if err := w.Send(context.Background(), task.ID, "发布进度？", codex.TurnOptions{}); err == nil {
+		t.Fatal("normal questions should wait while a release operation runs")
+	}
+}
+
+func TestCompletedTaskCanDiscussReleaseWithoutChangingStatus(t *testing.T) {
+	task := domain.Task{Phase: "done", Status: "completed", CodexActive: true}
+	if !canDiscussRelease(task) || normalizeExecutionState(task).Status != "completed" {
+		t.Fatal("completed task should allow release questions and retain its completed status")
+	}
+	task.Status = "archived"
+	if canDiscussRelease(task) {
+		t.Fatal("archived task should require restoration before sending questions")
+	}
+}
+
+func TestDiscussionFullAccessCannotBypassReleaseState(t *testing.T) {
+	task := &domain.Task{ID: "task", Phase: "release", Status: "running", CodexThreadID: "test-thread"}
+	w := New(&recoveryStore{task: task})
+	err := w.Send(context.Background(), task.ID, "检查测试服", codex.TurnOptions{DiscussionFullAccess: true})
+	if err == nil || task.Status != "running" {
+		t.Fatalf("full access bypassed release state: status=%q, err=%v", task.Status, err)
+	}
+}
+
+func TestManuallySkippingLastReleaseStepCompletesTask(t *testing.T) {
+	steps := initialReleaseSteps()
+	steps[0]["status"], steps[1]["status"], steps[2]["status"] = "skipped", "success", "waiting_input"
+	task := &domain.Task{ID: "task", Phase: "release", Status: "waiting_user", Result: map[string]any{"releaseSteps": steps}}
+	w := New(&recoveryStore{task: task, statuses: map[string]string{}})
+	action := domain.ApprovalAction{Action: "skip_release_step", ReleaseStepID: "git"}
+	if err := w.Approve(context.Background(), task.ID, action, codex.TurnOptions{}); err == nil || task.Status != "waiting_user" {
+		t.Fatal("a stale confirmation must not skip the current step")
+	}
+	action.ReleaseStepID = "deploy"
+	if err := w.Approve(context.Background(), task.ID, action, codex.TurnOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	deploy := releaseStepsFrom(task.Result["releaseSteps"])[2]
+	if task.Phase != "done" || task.Status != "completed" || deploy["status"] != "skipped" || deploy["skipReason"] == nil {
+		t.Fatalf("unexpected completion: phase=%q status=%q step=%v", task.Phase, task.Status, deploy)
+	}
+}
+
+func TestCompletedTaskReopensOnlyForAnExplicitRevisionEvent(t *testing.T) {
+	task := domain.Task{Phase: "done", Status: "completed", Result: map[string]any{
+		"deploymentRepairReviewSkipped": true, "deploymentArgs": []string{"system-tag-backfill"},
+		"releaseGitRepositories": []string{"old"}, "releaseStatus": "success",
+		"deploymentLogID": "log", "apiChange": true,
+	}}
+	prose := codex.TurnResult{Phase: completedQAPhase, Status: "completed", Text: "这里是排查说明。"}
+	if summary := completedRevisionRequest(task, prose); summary != "" {
+		t.Fatalf("ordinary question reopened development: %q", summary)
+	}
+	turn := codex.TurnResult{Phase: completedQAPhase, Status: "completed", Text: `WORKFLOW_EVENT: {"type":"development_revision_requested","summary":"修复分页错误"}`}
+	summary := completedRevisionRequest(task, turn)
+	if summary != "修复分页错误" {
+		t.Fatalf("explicit revision was not accepted: %q", summary)
+	}
+	turn.Status = "interrupted"
+	if completedRevisionRequest(task, turn) != "" {
+		t.Fatal("an interrupted turn must not reopen development")
+	}
+	result := developmentRevisionResult(task, summary)
+	for _, key := range []string{"deploymentRepairReviewSkipped", "deploymentArgs", "releaseGitRepositories", "releaseStatus"} {
+		if result[key] != nil {
+			t.Fatalf("reopened development reused old release state: %s", key)
+		}
+	}
+	if result["postCompletionRevision"] != true || result["apiChange"] != false || result["deploymentLogID"] != "log" {
+		t.Fatalf("unexpected new development result: %+v", result)
 	}
 }
