@@ -2,6 +2,9 @@ package service
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -9,20 +12,65 @@ import (
 	"workflow-automation/internal/domain"
 )
 
-func TestDevelopmentContinuationBudget(t *testing.T) {
+func TestDevelopmentContinuationAllowsProgressUpToSafetyLimit(t *testing.T) {
 	hub := newConversationHub()
 	run := hub.developmentRun("develop")
-	run.remaining = maxDevelopmentContinuations
+	run.start("baseline")
 	for want := 1; want <= maxDevelopmentContinuations; want++ {
-		if got, ok := run.takeContinuation(); !ok || got != want {
-			t.Fatalf("continuation %d = %d, %v", want, got, ok)
+		if got, progressed := run.takeContinuation(fmt.Sprint(want)); !progressed || got != want {
+			t.Fatalf("continuation %d = %d, progress=%v", want, got, progressed)
 		}
 	}
-	if _, ok := run.takeContinuation(); ok {
-		t.Fatal("continuation ran past the limit")
+	if got, _ := run.takeContinuation("another change"); got != 0 {
+		t.Fatal("continuation ran past the overall limit")
 	}
-	if _, ok := hub.developmentRun("other").takeContinuation(); ok {
+	if got, _ := hub.developmentRun("other").takeContinuation("other"); got != 0 {
 		t.Fatal("a different task inherited the budget")
+	}
+}
+
+func TestDevelopmentContinuationStopsOnRepeatedWorktree(t *testing.T) {
+	var run developmentRun
+	run.start("baseline")
+	for i, snapshot := range []string{"baseline", "implementation", "baseline"} {
+		if attempt, progress := run.takeContinuation(snapshot); attempt != i+1 || progress != (i == 1) {
+			t.Fatalf("turn %d: continuation=%d progress=%v", i+1, attempt, progress)
+		}
+	}
+	if attempt, progress := run.takeContinuation("implementation"); attempt != 0 || progress {
+		t.Fatalf("repeating an earlier worktree should stop: continuation=%d progress=%v", attempt, progress)
+	}
+}
+
+func TestDevelopmentSnapshotTracksEditsWithinNestedRepository(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	repo := filepath.Join(root, "child")
+	if err := os.Mkdir(repo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := git(ctx, repo, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	w := New(&recoveryStore{task: &domain.Task{ID: "task", RepositoryPath: root}})
+	original := w.developmentSnapshot("task")
+	path := filepath.Join(repo, "source.go")
+	if err := os.WriteFile(path, []byte("package a"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	first := w.developmentSnapshot("task")
+	if err := os.WriteFile(path, []byte("package b"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	second := w.developmentSnapshot("task")
+	if original == "" || first == "" || second == "" || original == first || first == second {
+		t.Fatalf("snapshot failed to track nested and same-size edits: %q %q %q", original, first, second)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if restored := w.developmentSnapshot("task"); restored != original {
+		t.Fatal("the same worktree should have the same snapshot")
 	}
 }
 
@@ -90,5 +138,22 @@ func TestDevelopmentCheckpointPersistsAndFeedsResume(t *testing.T) {
 	}
 	if store.statuses[task.ID] != "waiting_user" {
 		t.Fatal("workbench should wait when the continuation budget is exhausted")
+	}
+}
+
+func TestApplyCompletedRevisionUpdatesCurrentPlan(t *testing.T) {
+	result := map[string]any{"summary": "保留原方案", "approvedPlan": "旧方案", "developmentRevision": "新要求"}
+	applyCompletedRevision(result, "完整新方案")
+	if result["approvedPlan"] != "完整新方案" || result["summary"] != "保留原方案" || result["developmentRevision"] != nil {
+		t.Fatalf("unexpected revised plan state: %+v", result)
+	}
+	applyCompletedRevision(result, "未授权覆盖")
+	if result["approvedPlan"] != "完整新方案" {
+		t.Fatal("development without a requested revision overwrote the plan")
+	}
+	result["developmentRevision"] = "下一轮变更"
+	applyCompletedRevision(result, "")
+	if plan, _ := result["approvedPlan"].(string); !strings.Contains(plan, "完整新方案") || !strings.Contains(plan, "下一轮变更") {
+		t.Fatalf("fallback lost the current plan or the accepted change: %q", plan)
 	}
 }

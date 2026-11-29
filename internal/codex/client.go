@@ -77,9 +77,10 @@ type TurnOptions struct {
 	ServiceTier     string `json:"serviceTier,omitempty"`
 }
 type Message struct {
-	Role  string `json:"role"`
-	Text  string `json:"text"`
-	Steps []Step `json:"steps,omitempty"`
+	TurnID string `json:"turnId,omitempty"`
+	Role   string `json:"role"`
+	Text   string `json:"text"`
+	Steps  []Step `json:"steps,omitempty"`
 }
 
 func sortModelsByVersion(models []map[string]any) {
@@ -473,6 +474,7 @@ func Read(ctx context.Context, threadID string) ([]Message, error) {
 	var result struct {
 		Thread struct {
 			Turns []struct {
+				ID     string            `json:"id"`
 				Items  []json.RawMessage `json:"items"`
 				Status string            `json:"status"`
 			} `json:"turns"`
@@ -483,49 +485,60 @@ func Read(ctx context.Context, threadID string) ([]Message, error) {
 	}
 	messages := []Message{}
 	for _, turn := range result.Thread.Turns {
-		var steps []Step
-		var visibleParts []string
-		for _, rawItem := range turn.Items {
-			if step, ok := stepFromItem(rawItem, turn.Status != "inProgress"); ok {
-				steps = append(steps, step)
-			}
-			var item struct {
-				Type    string `json:"type"`
-				Text    string `json:"text"`
-				Phase   string `json:"phase"`
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-			}
-			if json.Unmarshal(rawItem, &item) != nil {
-				continue
-			}
-			if item.Type == "userMessage" {
-				text := ""
-				for _, part := range item.Content {
-					if part.Type == "text" {
-						text += part.Text
-					}
+		messages = appendTurnMessages(messages, turn.ID, turn.Status, turn.Items)
+	}
+	return messages, nil
+}
+
+func appendTurnMessages(messages []Message, turnID, status string, items []json.RawMessage) []Message {
+	var steps []Step
+	var visibleParts []string
+	flushReply := func() {
+		if len(visibleParts) > 0 || len(steps) > 0 {
+			messages = append(messages, Message{TurnID: turnID, Role: "codex", Text: strings.Join(visibleParts, "\n\n"), Steps: steps})
+		}
+		steps = nil
+		visibleParts = nil
+	}
+	for _, rawItem := range items {
+		if step, ok := stepFromItem(rawItem, status != "inProgress"); ok {
+			steps = append(steps, step)
+			continue
+		}
+		var item struct {
+			Type    string `json:"type"`
+			Text    string `json:"text"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(rawItem, &item) != nil {
+			continue
+		}
+		switch item.Type {
+		case "userMessage":
+			var text strings.Builder
+			for _, part := range item.Content {
+				if part.Type == "text" {
+					text.WriteString(part.Text)
 				}
-				if text != "" {
-					messages = append(messages, Message{Role: "user", Text: text})
-				}
 			}
-			if (item.Type == "agentMessage" || item.Type == "plan") && item.Text != "" {
+			if text.Len() > 0 {
+				flushReply()
+				messages = append(messages, Message{TurnID: turnID, Role: "user", Text: text.String()})
+			}
+		case "agentMessage", "plan":
+			if item.Text != "" {
 				visibleParts = append(visibleParts, item.Text)
 			}
 		}
-		visibleText := strings.Join(visibleParts, "\n\n")
-		if visibleText != "" || len(steps) > 0 {
-			messages = append(messages, Message{Role: "codex", Text: visibleText, Steps: steps})
-		}
-
-		if turn.Status == "interrupted" {
-			messages = append(messages, Message{Role: "codex", Text: "用户已终止"})
-		}
 	}
-	return messages, nil
+	flushReply()
+	if status == "interrupted" {
+		messages = append(messages, Message{TurnID: turnID, Role: "codex", Text: "用户已终止"})
+	}
+	return messages
 }
 
 // ReleaseThread closes this workbench's idle writer for the given Codex thread.

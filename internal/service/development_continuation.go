@@ -12,9 +12,13 @@ import (
 	"workflow-automation/internal/domain"
 )
 
-const maxDevelopmentContinuations = 2
+const maxDevelopmentContinuations = 10
+const maxDevelopmentIdleTurns = 2
 
-const developmentContinuationPrompt = "继续完成已审核方案。上一轮提前结束了，请从现有代码和执行结果接着做，立即实现下一个可执行的步骤并验证。还有可执行的工作时继续调用工具，不要只汇报剩余事项。只有存在明确且无法自行解决的阻塞时才结束并发出 development_blocked。"
+const legacyDevelopmentContinuationPrompt = "继续完成已审核方案。上一轮提前结束了，请从现有代码和执行结果接着做，立即实现下一个可执行的步骤并验证。还有可执行的工作时继续调用工具，不要只汇报剩余事项。只有存在明确且无法自行解决的阻塞时才结束并发出 development_blocked。"
+const developmentContinuationPrompt = "继续已审核的开发任务。直接执行最近检查点中的下一项；保留已有改动。只读取修改该项所需的文件，然后在本轮用工具实际修改代码并做针对性验证。已完成的项目指令、工作树和差异检查无需从头重复，除非发现它们已变化。不要以新的排查清单或准备下轮编码作为本轮结束理由。一个子项有阻塞时先做其他可执行项；只有没有任何可执行项时，才报告明确阻塞并发出 development_blocked。"
+
+const developmentRevisionPrompt = "根据刚收到的审核意见继续开发。以用户原话为准，审核意见中明确变更的要求优先于旧方案。立即修改并验证，完成后发出 development_complete，返回结果审核。"
 
 func developmentPrompt(task domain.Task, message string) string {
 	plan, _ := task.Result["approvedPlan"].(string)
@@ -23,6 +27,9 @@ func developmentPrompt(task domain.Task, message string) string {
 	}
 	var state strings.Builder
 	fmt.Fprintf(&state, "\nTask context (verify against the working tree):\nRequirement: %s\nApproved plan:\n%s", task.Description, plan)
+	if revision, ok := task.Result["developmentRevision"].(string); ok && revision != "" {
+		fmt.Fprintf(&state, "\nLatest requested revision (takes precedence over conflicting parts of the plan):\n%s", revision)
+	}
 	if checkpoint, ok := task.Result["developmentCheckpoint"].(map[string]any); ok {
 		fmt.Fprintf(&state, "\nPrevious checkpoint: %s\nSuggested next action: %s", checkpoint["summary"], checkpoint["nextAction"])
 		if checks, ok := checkpoint["checks"].([]any); ok && len(checks) > 0 {
@@ -34,9 +41,30 @@ func developmentPrompt(task domain.Task, message string) string {
 	return prompt + state.String() + userRequestHeader + message
 }
 
+func applyCompletedRevision(result map[string]any, revisedPlan string) {
+	revision, _ := result["developmentRevision"].(string)
+	if strings.TrimSpace(revision) == "" {
+		return
+	}
+	plan := strings.TrimSpace(revisedPlan)
+	if plan == "" {
+		previousPlan, _ := result["approvedPlan"].(string)
+		if previousPlan == "" {
+			previousPlan, _ = result["summary"].(string)
+		}
+		// Older Codex responses can finish without a consolidated plan.
+		// Preserve the accepted amendment and make its precedence explicit.
+		plan = strings.TrimSpace(previousPlan + "\n\n## 最新审核修订\n\n以下要求优先于上文对应条款。\n\n" + revision)
+	}
+	result["approvedPlan"] = plan
+	delete(result, "developmentRevision")
+}
+
 type developmentRun struct {
 	mu        sync.Mutex
 	remaining int
+	idleTurns int
+	snapshots map[string]struct{}
 }
 
 func (h *conversationHub) developmentRun(taskID string) *developmentRun {
@@ -45,23 +73,88 @@ func (h *conversationHub) developmentRun(taskID string) *developmentRun {
 	return &h.state(taskID).development
 }
 
-// takeContinuation is called with the run locked.
-func (r *developmentRun) takeContinuation() (int, bool) {
+// The caller holds the run lock while starting or advancing a development run.
+func (r *developmentRun) start(snapshot string) {
+	r.remaining = maxDevelopmentContinuations
+	r.idleTurns = 0
+	r.snapshots = make(map[string]struct{})
+	if snapshot != "" {
+		r.snapshots[snapshot] = struct{}{}
+	}
+}
+
+func (r *developmentRun) takeContinuation(snapshot string) (attempt int, progressed bool) {
 	if r.remaining <= 0 {
 		return 0, false
 	}
+	if _, seen := r.snapshots[snapshot]; snapshot != "" && !seen && len(r.snapshots) > 0 {
+		progressed = true
+		r.idleTurns = 0
+	} else {
+		r.idleTurns++
+	}
+	if snapshot != "" && r.snapshots != nil {
+		r.snapshots[snapshot] = struct{}{}
+	}
+	if r.idleTurns >= maxDevelopmentIdleTurns {
+		r.remaining = 0
+		return 0, false
+	}
 	r.remaining--
-	return maxDevelopmentContinuations - r.remaining, true
+	return maxDevelopmentContinuations - r.remaining, progressed
+}
+
+func (w *Workflow) beginDevelopmentRevision(ctx context.Context, task domain.Task, run *developmentRun, summary string) {
+	result := copyMap(task.Result)
+	result["developmentRevision"] = summary
+	delete(result, "developmentCheckpoint")
+	if err := w.repo.UpdateResult(ctx, task.ID, result); err != nil {
+		log.Printf("save development revision task_id=%s err=%v", task.ID, err)
+		w.persistenceFailure(ctx, task.ID)
+		return
+	}
+	if err := w.repo.SetPhase(ctx, task.ID, "development", "running"); err != nil {
+		log.Printf("reopen development task_id=%s err=%v", task.ID, err)
+		w.persistenceFailure(ctx, task.ID)
+		return
+	}
+	task.Result = result
+	snapshot := w.developmentSnapshot(task.ID)
+	_ = w.repo.AppendEvent(ctx, task.ID, "system", "收到明确修改意见，重新进入开发")
+	if err := codex.Send(task.CodexThreadID, developmentPrompt(task, developmentRevisionPrompt), w.callbacks(task.ID)); err != nil {
+		run.remaining = 0
+		log.Printf("start development revision task_id=%s err=%v", task.ID, err)
+		saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = w.repo.SetStatus(saveCtx, task.ID, "codex_error")
+		_ = w.repo.AppendEvent(saveCtx, task.ID, "error", "无法启动整改开发，可发送消息继续")
+		return
+	}
+	run.start(snapshot)
 }
 
 func (w *Workflow) continueDevelopment(ctx context.Context, task domain.Task, run *developmentRun) {
-	attempt, ok := run.takeContinuation()
-	if !ok {
+	var snapshot string
+	if run.remaining > 0 {
+		snapshot = w.developmentSnapshot(task.ID)
+	}
+	attempt, progressed := run.takeContinuation(snapshot)
+	if attempt == 0 {
 		_ = w.repo.SetStatus(ctx, task.ID, "waiting_user")
-		_ = w.repo.AppendEvent(ctx, task.ID, "system", "开发尚未完成，已停止自动续跑，可发送消息继续")
+		message := "开发尚未完成，已达到自动续跑上限，可发送消息继续"
+		if run.idleTurns >= maxDevelopmentIdleTurns {
+			message = "连续两轮未检测到新的工作区改动，已停止自动续跑"
+		}
+		_ = w.repo.AppendEvent(ctx, task.ID, "system", message)
 		return
 	}
-	_ = w.repo.AppendEvent(ctx, task.ID, "system", fmt.Sprintf("开发尚未完成，Codex 自动续跑（%d/%d）", attempt, maxDevelopmentContinuations))
+	message := fmt.Sprintf("开发尚未完成，Codex 自动续跑（%d/%d）", attempt, maxDevelopmentContinuations)
+	if progressed {
+		message += "，检测到新的工作区改动"
+	} else {
+		message += "，本轮未检测到新的工作区改动"
+	}
+	_ = w.repo.AppendEvent(ctx, task.ID, "system", message)
 
 	if err := codex.Send(task.CodexThreadID, developmentPrompt(task, developmentContinuationPrompt), w.callbacks(task.ID)); err != nil {
 		run.remaining = 0

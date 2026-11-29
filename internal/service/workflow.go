@@ -244,7 +244,7 @@ func (w *Workflow) Conversation(ctx context.Context, id string) ([]codex.Message
 		return nil, err
 	}
 	for i, message := range messages {
-		if message.Role == "user" && strings.HasSuffix(message.Text, userRequestHeader+developmentContinuationPrompt) {
+		if message.Role == "user" && (strings.HasSuffix(message.Text, userRequestHeader+developmentContinuationPrompt) || strings.HasSuffix(message.Text, userRequestHeader+legacyDevelopmentContinuationPrompt)) {
 			messages[i].Role = "system"
 			messages[i].Text = "工作台自动续跑开发"
 		}
@@ -325,12 +325,13 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 	if options.Mode != "" && options.Mode != "plan" && options.Mode != "default" {
 		return errors.New("工作模式仅支持 Plan 或默认问答")
 	}
-	if options.Mode == "plan" && !inPlan && phase != "development" {
-		return errors.New("Plan 模式只可在 Plan 讨论和开发阶段使用")
+	inDevelopmentDiscussion := phase == "development" || phase == "dev_review"
+	if options.Mode == "plan" && !inPlan && !inDevelopmentDiscussion {
+		return errors.New("Plan 模式只可在方案讨论、开发和开发结果审核阶段使用")
 	}
 	if inPlan && options.Mode == "default" {
 		phase = planQAPhase
-	} else if phase == "development" && options.Mode == "plan" {
+	} else if inDevelopmentDiscussion && options.Mode == "plan" {
 		phase = developmentPlanPhase
 	}
 	waitingApproval := task.Status == "waiting_approval" || task.Approval != nil
@@ -357,8 +358,10 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 		}
 	}
 	prompt := workflowPrompt(phase, message)
+	var snapshot string
 	if phase == "development" {
 		prompt = developmentPrompt(task, message)
+		snapshot = w.developmentSnapshot(id)
 	}
 	if err := codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options); err != nil {
 		if phase == "plan" {
@@ -370,7 +373,7 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 		return err
 	}
 	if phase == "development" {
-		run.remaining = maxDevelopmentContinuations
+		run.start(snapshot)
 	}
 	_ = w.repo.AppendEvent(ctx, id, "system", "用户向 Codex 提交了后续指令")
 	return nil
@@ -451,12 +454,13 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			}
 			task.Result = result
 			prompt := developmentPrompt(task, "请立即开始实现已审核方案。")
+			snapshot := w.developmentSnapshot(id)
 			if err = codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options); err != nil {
 				_ = w.repo.SetStatus(ctx, id, "codex_error")
 				_ = w.repo.AppendEvent(ctx, id, "error", "方案已通过，启动 Codex 开发回合失败，可发送消息继续")
 				return err
 			}
-			run.remaining = maxDevelopmentContinuations
+			run.start(snapshot)
 			return nil
 		case "request_changes":
 			if action.Comment == "" {
@@ -713,7 +717,7 @@ func (w *Workflow) callbacks(taskID string) codex.Callbacks {
 					log.Printf("task workflow: task_id=%s stage=plan_output_history_read_failed err=%v", taskID, historyErr)
 				}
 			}
-			if turn.Phase == "development" && turn.Status == "completed" {
+			if (turn.Phase == "development" || turn.Phase == "dev_review") && turn.Status == "completed" {
 				if _, ok := parseWorkflowEvent(turn.Text); !ok {
 					if streamed := w.conversationStreams.currentTurnText(taskID); streamed != "" {
 						turn.Text = streamed
@@ -861,6 +865,17 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			_ = w.repo.AppendEvent(ctx, taskID, "error", "创建方案审批记录失败："+err.Error())
 			w.persistenceFailure(ctx, taskID)
 		}
+	case "development_revision_requested":
+		if task.Phase != "dev_review" || turn.Phase != "dev_review" {
+			w.invalidEvent(ctx, taskID)
+			return
+		}
+		summary := strings.TrimSpace(event.Summary)
+		if summary == "" {
+			_ = w.repo.SetStatus(ctx, taskID, "waiting_user")
+			return
+		}
+		w.beginDevelopmentRevision(ctx, task, run, summary)
 	case "development_checkpoint":
 		if task.Phase != "development" || turn.Phase != "development" || task.Status != "running" {
 			w.invalidEvent(ctx, taskID)
@@ -903,7 +918,9 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 		result := copyMap(task.Result)
 		run.remaining = 0
 		delete(result, "developmentCheckpoint")
+		applyCompletedRevision(result, event.RevisedPlan)
 		result["developmentSummary"] = event.Summary
+		result["developmentReport"] = developmentReport(event)
 		result["changes"] = event.Changes
 		if err = w.repo.UpdateResult(ctx, taskID, result); err != nil {
 			w.persistenceFailure(ctx, taskID)
@@ -947,6 +964,11 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 		}
 		result := copyMap(task.Result)
 		result["fixSummary"] = event.Summary
+		result["developmentSummary"] = event.Summary
+		result["developmentReport"] = developmentReport(event)
+		if event.Changes != nil {
+			result["changes"] = event.Changes
+		}
 		risks := risksFrom(result)
 		for i := range risks {
 			if risks[i].Status == "fixing" {
