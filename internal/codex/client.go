@@ -78,11 +78,12 @@ type TurnOptions struct {
 	ServiceTier     string   `json:"serviceTier,omitempty"`
 }
 type Message struct {
-	TurnID string   `json:"turnId,omitempty"`
-	Role   string   `json:"role"`
-	Text   string   `json:"text"`
-	Steps  []Step   `json:"steps,omitempty"`
-	Images []string `json:"images,omitempty"`
+	CreatedAt *time.Time `json:"createdAt,omitempty"`
+	TurnID    string     `json:"turnId,omitempty"`
+	Role      string     `json:"role"`
+	Text      string     `json:"text"`
+	Steps     []Step     `json:"steps,omitempty"`
+	Images    []string   `json:"images,omitempty"`
 }
 
 func sortModelsByVersion(models []map[string]any) {
@@ -478,9 +479,11 @@ func Read(ctx context.Context, threadID string) ([]Message, error) {
 	var result struct {
 		Thread struct {
 			Turns []struct {
-				ID     string            `json:"id"`
-				Items  []json.RawMessage `json:"items"`
-				Status string            `json:"status"`
+				ID          string            `json:"id"`
+				Items       []json.RawMessage `json:"items"`
+				Status      string            `json:"status"`
+				StartedAt   int64             `json:"startedAt"`
+				CompletedAt int64             `json:"completedAt"`
 			} `json:"turns"`
 		} `json:"thread"`
 	}
@@ -489,20 +492,34 @@ func Read(ctx context.Context, threadID string) ([]Message, error) {
 	}
 	messages := []Message{}
 	for _, turn := range result.Thread.Turns {
-		messages = appendTurnMessages(messages, turn.ID, turn.Status, turn.Items)
+		messages = appendTurnMessages(messages, turn.ID, turn.Status, turn.Items, turn.StartedAt, turn.CompletedAt)
 	}
 	return messages, nil
 }
 
-func appendTurnMessages(messages []Message, turnID, status string, items []json.RawMessage) []Message {
+func conversationTimestamp(itemMillis, turnSeconds int64) *time.Time {
+	if itemMillis > 0 {
+		stamp := time.UnixMilli(itemMillis).UTC()
+		return &stamp
+	}
+	if turnSeconds > 0 {
+		stamp := time.Unix(turnSeconds, 0).UTC()
+		return &stamp
+	}
+	return nil
+}
+
+func appendTurnMessages(messages []Message, turnID, status string, items []json.RawMessage, startedAt, completedAt int64) []Message {
 	var steps []Step
 	var visibleParts []string
+	var replyAt *time.Time
 	flushReply := func() {
 		if len(visibleParts) > 0 || len(steps) > 0 {
-			messages = append(messages, Message{TurnID: turnID, Role: "codex", Text: strings.Join(visibleParts, "\n\n"), Steps: steps})
+			messages = append(messages, Message{TurnID: turnID, Role: "codex", Text: strings.Join(visibleParts, "\n\n"), Steps: steps, CreatedAt: replyAt})
 		}
 		steps = nil
 		visibleParts = nil
+		replyAt = nil
 	}
 	for _, rawItem := range items {
 		if step, ok := stepFromItem(rawItem, status != "inProgress"); ok {
@@ -510,9 +527,11 @@ func appendTurnMessages(messages []Message, turnID, status string, items []json.
 			continue
 		}
 		var item struct {
-			Type    string `json:"type"`
-			Text    string `json:"text"`
-			Content []struct {
+			Type          string `json:"type"`
+			Text          string `json:"text"`
+			StartedAtMs   int64  `json:"startedAtMs"`
+			CompletedAtMs int64  `json:"completedAtMs"`
+			Content       []struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
 				Path string `json:"path"`
@@ -535,17 +554,27 @@ func appendTurnMessages(messages []Message, turnID, status string, items []json.
 			}
 			if text.Len() > 0 || len(images) > 0 {
 				flushReply()
-				messages = append(messages, Message{TurnID: turnID, Role: "user", Text: text.String(), Images: images})
+				messages = append(messages, Message{TurnID: turnID, Role: "user", Text: text.String(), Images: images, CreatedAt: conversationTimestamp(item.StartedAtMs, startedAt)})
 			}
 		case "agentMessage", "plan":
 			if item.Text != "" {
 				visibleParts = append(visibleParts, item.Text)
+				stamp := item.CompletedAtMs
+				if stamp == 0 {
+					stamp = item.StartedAtMs
+				}
+				if stamp > 0 {
+					replyAt = conversationTimestamp(stamp, 0)
+				}
 			}
 		}
 	}
+	if replyAt == nil {
+		replyAt = conversationTimestamp(0, completedAt)
+	}
 	flushReply()
 	if status == "interrupted" {
-		messages = append(messages, Message{TurnID: turnID, Role: "codex", Text: "用户已终止"})
+		messages = append(messages, Message{TurnID: turnID, Role: "codex", Text: "用户已终止", CreatedAt: conversationTimestamp(0, completedAt)})
 	}
 	return messages
 }

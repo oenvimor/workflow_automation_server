@@ -3,11 +3,13 @@ package service
 import (
 	"strings"
 	"sync"
+	"time"
 	"workflow-automation/internal/codex"
 )
 
 // ConversationUpdate carries one assistant turn update to an open workbench session.
 type ConversationUpdate struct {
+	CreatedAt  *time.Time              `json:"createdAt,omitempty"`
 	RequestID  string                  `json:"-"`
 	Restarting bool                    `json:"restarting"`
 	Steps      []codex.Step            `json:"steps,omitempty"`
@@ -25,6 +27,7 @@ type conversationHub struct {
 }
 
 type conversationState struct {
+	messageTime          *time.Time
 	development          developmentRun
 	restarting           bool
 	steps                []codex.Step
@@ -48,6 +51,18 @@ func (h *conversationHub) publish(taskID string, update ConversationUpdate) {
 	defer h.mu.Unlock()
 
 	state := h.state(taskID)
+	switch update.Type {
+	case "turn_started", "turn_completed", "process_exited":
+		now := time.Now().UTC()
+		update.CreatedAt = &now
+		state.messageTime = update.CreatedAt
+	case "step", "delta":
+		if state.messageTime == nil {
+			now := time.Now().UTC()
+			state.messageTime = &now
+		}
+		update.CreatedAt = state.messageTime
+	}
 	switch update.Type {
 	case "user_input_requested":
 		state.pendingUserInputs = append(state.pendingUserInputs, update.UserInput)
@@ -175,6 +190,7 @@ func (h *conversationHub) subscribe(taskID string) ([]ConversationUpdate, <-chan
 	if state.active {
 		replay = append(replay, ConversationUpdate{
 			Type:       "turn_snapshot",
+			CreatedAt:  state.messageTime,
 			Restarting: state.restarting,
 			Text:       state.currentText.String(),
 			Steps:      append([]codex.Step(nil), state.steps...),
@@ -182,6 +198,7 @@ func (h *conversationHub) subscribe(taskID string) ([]ConversationUpdate, <-chan
 	} else {
 		replay = append(replay, ConversationUpdate{
 			Type:       "turn_snapshot",
+			CreatedAt:  state.messageTime,
 			Restarting: state.restarting,
 			Text:       state.lastComplete,
 			Completed:  true,
