@@ -27,6 +27,9 @@ func (w *Workflow) talkinTestServices(ctx context.Context, task domain.Task, arg
 		}
 	}
 	for _, repo := range releaseValue[[]releaseRepository](task.Result["releaseGitRepositories"]) {
+		if repo.Skipped {
+			continue
+		}
 		root, err := w.resolveGitRepository(ctx, task.ID, repo.Path)
 		if err != nil {
 			return nil, err
@@ -70,8 +73,11 @@ func (w *Workflow) talkinTestServices(ctx context.Context, task domain.Task, arg
 			services[service] = true
 		}
 	}
-	if len(services) == 0 || (len(args) > 0 && !services["user"]) {
-		return nil, errors.New("未找到本次部署的服务，system-tag-backfill 要求本次发布包含 user")
+	if len(services) == 0 {
+		return nil, errors.New("未找到本次需要部署的 Talkin 测试服务")
+	}
+	if len(args) > 0 && !services["user"] {
+		return nil, errors.New("system-tag-backfill 要求本次发布包含 user")
 	}
 	names := make([]string, 0, len(services))
 	for name := range services {

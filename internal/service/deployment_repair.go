@@ -106,7 +106,7 @@ func (w *Workflow) startDeploymentRepair(ctx context.Context, task domain.Task, 
 		return err
 	}
 	result := copyMap(task.Result)
-	if os.Getenv("WORKFLOW_TALKIN_TEST_SSH_HOST") != "" && strings.TrimSpace(os.Getenv("WORKFLOW_RELEASE_DEPLOY_CMD")) == "" {
+	if strings.TrimSpace(os.Getenv("WORKFLOW_RELEASE_DEPLOY_CMD")) == "" {
 		services, err := w.talkinTestServices(ctx, task, nil)
 		if err == nil {
 			result["deploymentRepairServices"] = services

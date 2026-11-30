@@ -1585,7 +1585,7 @@ func (w *Workflow) approveDeployment(ctx context.Context, task domain.Task, acti
 			return err
 		}
 		if strings.TrimSpace(os.Getenv("WORKFLOW_RELEASE_DEPLOY_CMD")) == "" {
-			if len(steps) != 3 || os.Getenv("WORKFLOW_TALKIN_TEST_SSH_HOST") == "" {
+			if len(steps) != 3 {
 				return errors.New("尚未配置部署命令 WORKFLOW_RELEASE_DEPLOY_CMD，任务仍在等待执行")
 			}
 			if _, err := w.talkinTestServices(ctx, task, args); err != nil {
@@ -1638,10 +1638,11 @@ func applyDeploymentArgs(result map[string]any, args *[]string) error {
 func (w *Workflow) buildAndDeploy(task domain.Task, result, step map[string]any) error {
 	deploy := strings.TrimSpace(os.Getenv("WORKFLOW_RELEASE_DEPLOY_CMD"))
 	if deploy == "" {
-		if host := os.Getenv("WORKFLOW_TALKIN_TEST_SSH_HOST"); host != "" {
-			return w.deployTalkinTest(task, result, step, host)
+		host := strings.TrimSpace(os.Getenv("WORKFLOW_TALKIN_TEST_SSH_HOST"))
+		if host == "" {
+			host = "testserver"
 		}
-		return errors.New("缺少本机部署配置：WORKFLOW_RELEASE_DEPLOY_CMD")
+		return w.deployTalkinTest(task, result, step, host)
 	}
 	build := strings.TrimSpace(os.Getenv("WORKFLOW_RELEASE_BUILD_CMD"))
 	if build != "" && result["releaseBuildComplete"] != true {

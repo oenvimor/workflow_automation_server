@@ -84,7 +84,7 @@ func TestTalkinTestDeploymentRunsBackfillAfterRollout(t *testing.T) {
 	runGit(root, "commit", "-m", "change user")
 	merged := runGit(root, "rev-parse", "HEAD")
 	result := map[string]any{
-		"releaseGitRepositories": []releaseRepository{{Path: "talkingo", Target: target, Merged: merged, Done: true}},
+		"releaseGitRepositories": []releaseRepository{{Path: "talkin_buddy", Skipped: true}, {Path: "talkingo", Target: target, Merged: merged, Done: true}},
 		"deploymentArgs":         []string{"system-tag-backfill"},
 	}
 	task := domain.Task{ID: "task", RepositoryPath: dir, Result: result}
@@ -94,6 +94,20 @@ func TestTalkinTestDeploymentRunsBackfillAfterRollout(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	write(filepath.Join(dir, "ssh"), "#!/bin/sh\nfor last do :; done\nprintf '%s\\n' \"$last\" >> \"$TALKIN_TEST_SSH_LOG\"\n", 0755)
 	step := map[string]any{}
+	t.Setenv("WORKFLOW_RELEASE_DEPLOY_CMD", "")
+	t.Setenv("WORKFLOW_TALKIN_TEST_SSH_HOST", "")
+	defaultResult := copyMap(result)
+	delete(defaultResult, "deploymentArgs")
+	if err := w.buildAndDeploy(task, defaultResult, map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	const connected = "printf '%s\\n' 'SSH 已连接到 Talkin 测试服务器'; "
+	if got, err := os.ReadFile(logPath); err != nil || string(got) != connected+mirrorDeploymentAnalysis+"exec \"$HOME\"/build user\n" {
+		t.Fatalf("default deployment must run the build without extra arguments: %q, %v", got, err)
+	}
+	if err := os.Remove(logPath); err != nil {
+		t.Fatal(err)
+	}
 	if err := w.deployTalkinTest(task, result, step, "testserver"); err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +115,6 @@ func TestTalkinTestDeploymentRunsBackfillAfterRollout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const connected = "printf '%s\\n' 'SSH 已连接到 Talkin 测试服务器'; "
 	want := connected + mirrorDeploymentAnalysis + "exec \"$HOME\"/build user\n" + connected + launchTalkinBackfill + "\n"
 	if string(got) != want {
 		t.Fatalf("SSH commands = %q, want %q", got, want)
