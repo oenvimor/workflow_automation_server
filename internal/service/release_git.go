@@ -33,6 +33,7 @@ type releaseRepository struct {
 	Target      string   `json:"target,omitempty"`
 	MergeSource string   `json:"mergeSource,omitempty"`
 	Done        bool     `json:"done,omitempty"`
+	Skipped     bool     `json:"skipped,omitempty"`
 }
 
 type releaseConflictFile struct {
@@ -60,12 +61,13 @@ func (w *Workflow) releaseRepositories(ctx context.Context, task domain.Task) ([
 	if err != nil {
 		return nil, err
 	}
-	// Talkin release approval covers the working trees of the two named repositories.
-	repositories := []releaseRepository{{Path: "talkin_buddy", StageAll: true}, {Path: "talkingo", StageAll: true}}
-	if _, err := w.resolveGitRepository(ctx, task.ID, repositories[0].Path); err == nil {
-		if _, err := w.resolveGitRepository(ctx, task.ID, repositories[1].Path); err != nil {
-			return nil, errors.New("Talkin 发布需要同时找到 talkin_buddy 和 talkingo 仓库")
+	var repositories []releaseRepository
+	for _, name := range []string{"talkin_buddy", "talkingo"} {
+		if _, err := w.resolveGitRepository(ctx, task.ID, name); err == nil {
+			repositories = append(repositories, releaseRepository{Path: name, StageAll: true})
 		}
+	}
+	if len(repositories) > 0 {
 		return repositories, nil
 	}
 	if filepath.Base(base) == "talkin_buddy" || filepath.Base(base) == "talkingo" {
@@ -131,6 +133,32 @@ func splitGitPaths(value string) []string {
 	return strings.FieldsFunc(value, func(r rune) bool { return r == 0 })
 }
 
+// Inspect local refs only so an unchanged repository never needs remote access.
+func hasTalkinReleaseChanges(ctx context.Context, root string) (bool, error) {
+	status, err := git(ctx, root, "status", "--porcelain=v1", "--untracked-files=all")
+	if err != nil || status != "" {
+		return status != "", err
+	}
+	branch, err := gitReleaseValue(ctx, root, "branch", "--show-current")
+	if err != nil || branch == "" || branch == "dev" || branch == "main" || branch == "master" {
+		return false, err
+	}
+	remote, _ := gitReleaseValue(ctx, root, "config", "--get", "branch."+branch+".remote")
+	if remote == "" || remote == "." {
+		remote = "origin"
+	}
+	for _, ref := range []string{"refs/remotes/" + remote + "/dev", "refs/heads/dev"} {
+		base, err := gitReleaseValue(ctx, root, "rev-parse", "--verify", ref)
+		if err != nil {
+			continue
+		}
+		commit, err := gitReleaseValue(ctx, root, "rev-list", "--max-count=1", base+"..HEAD")
+		return commit != "", err
+	}
+	// Let the normal release path fetch and validate dev if there is no local baseline.
+	return true, nil
+}
+
 func (w *Workflow) executeGitRelease(ctx context.Context, task domain.Task, result map[string]any, step map[string]any) (bool, error) {
 	repos := releaseValue[[]releaseRepository](result["releaseGitRepositories"])
 	if len(repos) == 0 {
@@ -157,6 +185,18 @@ func (w *Workflow) executeGitRelease(ctx context.Context, task domain.Task, resu
 		if !mutex.TryLock() {
 			return false, fmt.Errorf("仓库 %s 正在执行其他 Git 操作", filepath.Base(root))
 		}
+		if repo.StageAll && repo.Source == "" && repo.Worktree == "" && repo.Merged == "" {
+			changed, err := hasTalkinReleaseChanges(ctx, root)
+			if err != nil || !changed {
+				repo.Skipped = err == nil
+				mutex.Unlock()
+				if err != nil {
+					return false, fmt.Errorf("无法检查仓库 %s 的改动：%w", filepath.Base(root), err)
+				}
+				continue
+			}
+			repo.Skipped = false
+		}
 		update := func(activity string) error {
 			setReleaseActivity(step, filepath.Base(root)+" · "+activity)
 			return w.updateReleaseResult(task.ID, result)
@@ -167,7 +207,13 @@ func (w *Workflow) executeGitRelease(ctx context.Context, task domain.Task, resu
 			return waiting, err
 		}
 	}
-	step["activity"] = "已推送 dev，并回到原开发分支"
+	step["activity"] = "没有需要发布的 Git 改动"
+	for _, repo := range repos {
+		if repo.Done {
+			step["activity"] = "已推送 dev，并回到原开发分支"
+			break
+		}
+	}
 	return false, nil
 }
 

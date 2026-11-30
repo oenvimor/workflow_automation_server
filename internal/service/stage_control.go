@@ -82,7 +82,12 @@ func (w *Workflow) controlPhase(ctx context.Context, id string, action domain.Ap
 	} else if err := w.repo.SetPhaseAndResult(ctx, id, next, status, result); err != nil {
 		return err
 	}
-	return w.repo.AppendEvent(ctx, id, "system", "用户已跳过阶段："+action.Comment)
+	eventErr := w.repo.AppendEvent(ctx, id, "system", "用户已跳过阶段："+action.Comment)
+	if status == "ready" {
+		task.Phase, task.Status, task.Result = next, status, result
+		return errors.Join(eventErr, w.retryPhase(ctx, task, options, run))
+	}
+	return eventErr
 }
 
 func (w *Workflow) retryPhase(ctx context.Context, task domain.Task, options codex.TurnOptions, run *developmentRun) error {
@@ -99,6 +104,10 @@ func (w *Workflow) retryPhase(ctx context.Context, task domain.Task, options cod
 		}
 		return nil
 	}
+	return w.startCodexPhase(ctx, task, options, run)
+}
+
+func (w *Workflow) startCodexPhase(ctx context.Context, task domain.Task, options codex.TurnOptions, run *developmentRun) error {
 	phase := task.Phase
 	request := "继续处理当前阶段。结合会话中此前的指令和已完成的工作。\n" + initialPlanContext(task.Description, task.ImplementationApproach)
 	switch phase {
@@ -109,14 +118,19 @@ func (w *Workflow) retryPhase(ctx context.Context, task domain.Task, options cod
 	if err := w.ensureStageSession(ctx, &task); err != nil {
 		return errors.Join(err, w.repo.SetStatus(context.WithoutCancel(ctx), task.ID, "codex_error"))
 	}
-	if err := w.repo.SetStatus(ctx, task.ID, "running"); err != nil {
-		return err
+	if task.Status != "running" {
+		if err := w.repo.SetStatus(ctx, task.ID, "running"); err != nil {
+			return err
+		}
 	}
 	if phase == "plan" {
 		w.conversationStreams.markPlanTurn(task.ID)
 	}
-	if phase == "development" && task.Status == "ready" {
+	if phase == "development" && (task.Status == "ready" || task.Status == "running") {
 		request = "用户已确认启动开发，请按以下原始需求及已保存的方案开始实现。\n" + request
+	}
+	if phase == "code_review" {
+		request = "请审查本任务当前代码差异。\n" + request
 	}
 	if phase == "plan" {
 		if revision, _ := task.Result["pendingPlanRevision"].(string); revision != "" {
@@ -176,13 +190,6 @@ func preserveSkippedReleaseConflict(result map[string]any) {
 		result["skippedReleaseConflict"] = conflict
 		delete(result, "releaseConflict")
 	}
-}
-
-func (w *Workflow) waitForReleaseStep(ctx context.Context, id string, result map[string]any, steps []map[string]any, index int) error {
-	step := steps[index]
-	step["status"], step["activity"] = "waiting_input", "等待执行确认"
-	result["releaseSteps"], result["releaseStatus"] = steps, "waiting_input"
-	return w.repo.SetPhaseAndResult(ctx, id, "release", "waiting_user", result)
 }
 
 func (w *Workflow) startWaitingReleaseStep(ctx context.Context, task domain.Task, expectedID string) error {

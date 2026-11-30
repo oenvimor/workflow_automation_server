@@ -147,10 +147,30 @@ func TestTalkinReleaseStagesWholeTreeAndReturnsToFeature(t *testing.T) {
 	run(repo, "commit", "-m", "dev change")
 	run(repo, "push", "-u", "origin", "dev")
 	run(repo, "switch", "feature")
+	if changed, err := hasTalkinReleaseChanges(ctx, repo); err != nil || changed {
+		t.Fatalf("clean feature without unpublished commits: changed=%t, err=%v", changed, err)
+	}
+	run(repo, "switch", "-c", "main")
+	write(filepath.Join(repo, "main-only.txt"), "other branch change")
+	run(repo, "add", ".")
+	run(repo, "commit", "-m", "main-only change")
+	if changed, err := hasTalkinReleaseChanges(ctx, repo); err != nil || changed {
+		t.Fatalf("clean main is out of release scope: changed=%t, err=%v", changed, err)
+	}
+	run(repo, "switch", "feature")
+	write(filepath.Join(repo, "feature-only.txt"), "feature change")
+	run(repo, "add", ".")
+	run(repo, "commit", "-m", "feature-only change")
+	if changed, err := hasTalkinReleaseChanges(ctx, repo); err != nil || !changed {
+		t.Fatalf("clean feature with unpublished commits: changed=%t, err=%v", changed, err)
+	}
 	write(filepath.Join(repo, "tracked.txt"), "staged value")
 	run(repo, "add", ".")
 	write(filepath.Join(repo, "tracked.txt"), "latest value")
 	write(filepath.Join(repo, "new.txt"), "new file")
+	if changed, err := hasTalkinReleaseChanges(ctx, repo); err != nil || !changed {
+		t.Fatalf("working tree changes: changed=%t, err=%v", changed, err)
+	}
 
 	releaseRepo := &releaseRepository{Path: ".", StageAll: true}
 	var progress []string

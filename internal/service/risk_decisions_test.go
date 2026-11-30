@@ -12,13 +12,17 @@ import (
 
 type riskReleaseStore struct {
 	recoveryStore
-	releaseRisks []domain.Risk
-	stop         error
+	releaseRisks  []domain.Risk
+	releaseStatus string
+	steps         []map[string]any
+	stop          error
 }
 
-func (s *riskReleaseStore) SetPhaseAndResult(_ context.Context, _, phase, _ string, result map[string]any) error {
+func (s *riskReleaseStore) SetPhaseAndResult(_ context.Context, _, phase, status string, result map[string]any) error {
 	if phase == "release" {
 		s.releaseRisks = risksFrom(result)
+		s.releaseStatus = status
+		s.steps = releaseStepsFrom(result["releaseSteps"])
 	}
 	return s.stop
 }
@@ -41,6 +45,27 @@ func TestConfirmPendingRisksStartsReleaseInSameRequest(t *testing.T) {
 	err := workflow.Approve(context.Background(), task.ID, action, codex.TurnOptions{})
 	if !errors.Is(err, stop) || len(store.releaseRisks) != 2 || store.releaseRisks[0].Status != "accepted" || store.releaseRisks[1].Status != "accepted" {
 		t.Fatalf("release did not receive the accepted risks: %v, %v", err, store.releaseRisks)
+	}
+}
+
+func TestConfirmAutomaticallyStartsFirstReleaseStep(t *testing.T) {
+	t.Setenv("WORKFLOW_RELEASE_SQL_CHECK_CMD", "")
+	t.Setenv("WORKFLOW_RELEASE_CONFIG_CHECK_CMD", "")
+	for _, apiChange := range []bool{true, false} {
+		task := &domain.Task{
+			ID: "task", Phase: "risk_review", Status: "waiting_user",
+			Result: map[string]any{"apiChange": apiChange},
+		}
+		stop := errors.New("stop before external actions")
+		store := &riskReleaseStore{recoveryStore: recoveryStore{task: task}, stop: stop}
+		err := New(store).Approve(context.Background(), task.ID, domain.ApprovalAction{Action: "confirm"}, codex.TurnOptions{})
+		want := "skipped"
+		if apiChange {
+			want = "running"
+		}
+		if !errors.Is(err, stop) || store.releaseStatus != "running" || store.steps[0]["status"] != want {
+			t.Fatalf("apiChange=%t: release did not start automatically: %v, %v", apiChange, err, store.steps)
+		}
 	}
 }
 

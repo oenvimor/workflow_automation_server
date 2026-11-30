@@ -554,7 +554,11 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			result := copyMap(task.Result)
 			result["approvedPlan"] = result["summary"]
 			result["approvedPlanSummary"] = approval.Reason
-			return w.repo.CompleteApproval(ctx, approval.ID, id, "approved", action.Comment, "development", "ready", result)
+			if err := w.repo.CompleteApproval(ctx, approval.ID, id, "approved", action.Comment, "development", "running", result); err != nil {
+				return err
+			}
+			task.Phase, task.Status, task.Result = "development", "running", result
+			return w.startCodexPhase(ctx, task, options, run)
 		case "request_changes":
 			run := w.conversationStreams.developmentRun(id)
 			run.mu.Lock()
@@ -595,7 +599,11 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 		if task.Result["deploymentRepairPendingReview"] == true {
 			return w.beginRelease(ctx, task, deploymentRepairReleaseResult(task.Result))
 		}
-		return w.repo.SetPhase(ctx, id, "code_review", "ready")
+		if err := w.repo.SetPhase(ctx, id, "code_review", "running"); err != nil {
+			return err
+		}
+		task.Phase, task.Status = "code_review", "running"
+		return w.startCodexPhase(ctx, task, options, run)
 	case "risk_review":
 		run := w.conversationStreams.developmentRun(id)
 		run.mu.Lock()
@@ -736,7 +744,6 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			if step["status"] != "failed" {
 				continue
 			}
-			result["releaseStepGates"] = true
 			if action.ReleaseStepID != "" && step["id"] != action.ReleaseStepID {
 				return errors.New("当前发布步骤已变化，请刷新后重试")
 			}
@@ -787,7 +794,6 @@ func (w *Workflow) skipReleaseStep(ctx context.Context, task domain.Task, expect
 		step["finishedAt"] = time.Now().UTC().Format(time.RFC3339)
 		step["skipReason"] = "用户选择跳过"
 		delete(result, "deploymentApproved")
-		result["releaseStepGates"] = true
 		result["releaseSteps"] = steps
 		name := fmt.Sprint(step["name"])
 		for _, next := range steps[index+1:] {
@@ -1354,9 +1360,9 @@ func (w *Workflow) beginRelease(ctx context.Context, task domain.Task, result ma
 	archiveReleaseRound(result)
 	steps := initialReleaseSteps()
 	apiChange, _ := result["apiChange"].(bool)
-	result["releaseStepGates"] = true
+	delete(result, "releaseStepGates")
 	if apiChange {
-		return w.waitForReleaseStep(ctx, task.ID, result, steps, 0)
+		return w.startApifoxRelease(ctx, task, result, steps)
 	}
 	steps[0]["status"] = "skipped"
 	steps[0]["skipReason"] = "本次发布无接口变更"
@@ -1394,21 +1400,6 @@ func (w *Workflow) startApifoxRelease(ctx context.Context, task domain.Task, res
 func (w *Workflow) beginGitRelease(ctx context.Context, task domain.Task, result map[string]any) error {
 	steps := releaseStepsFrom(result["releaseSteps"])
 	result["releaseSteps"] = steps
-	if result["releaseStepGates"] == true {
-		for index := 1; index < len(steps); index++ {
-			step := steps[index]
-			if step["status"] == "success" || step["status"] == "skipped" {
-				continue
-			}
-			if isDeploymentStep(step) && result["deploymentApproved"] != true {
-				return w.waitForDeployment(ctx, task.ID, result, steps, index)
-			}
-			if !isDeploymentStep(step) && step["executionRequested"] != true {
-				return w.waitForReleaseStep(ctx, task.ID, result, steps, index)
-			}
-			break
-		}
-	}
 	result["releaseStatus"] = "running"
 	if err := w.repo.SetPhaseAndResult(ctx, task.ID, "release", "running", result); err != nil {
 		return err
@@ -1440,16 +1431,6 @@ func (w *Workflow) executeConfiguredRelease(taskID string) {
 			if err != nil {
 				log.Printf("save deployment wait state task_id=%s err=%v", taskID, err)
 			}
-			return
-		}
-		if result["releaseStepGates"] == true && step["executionRequested"] != true && !isDeploymentStep(step) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			err := w.waitForReleaseStep(ctx, taskID, result, steps, i)
-			cancel()
-			if err != nil {
-				log.Printf("save release wait state task_id=%s err=%v", taskID, err)
-			}
-			w.publishReleaseRefresh(taskID)
 			return
 		}
 		raw := strings.TrimSpace(os.Getenv(commands[id]))
