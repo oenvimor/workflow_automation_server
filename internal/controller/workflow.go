@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	"gorm.io/gorm"
@@ -101,7 +102,8 @@ func (c *Workflow) GetTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, t)
 }
 func (c *Workflow) Conversation(w http.ResponseWriter, r *http.Request) {
-	messages, err := c.service.Conversation(r.Context(), r.PathValue("id"))
+	taskID := r.PathValue("id")
+	messages, err := c.service.Conversation(r.Context(), taskID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeError(w, 404, "not_found", "任务不存在")
@@ -109,6 +111,18 @@ func (c *Workflow) Conversation(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 502, "codex_unavailable", err.Error())
 		}
 		return
+	}
+	dir := os.Getenv("WORKFLOW_IMAGE_DIR")
+	for i := range messages {
+		names := messages[i].Images[:0]
+		for _, path := range messages[i].Images {
+			name := filepath.Base(path)
+			if filepath.IsAbs(dir) && filepath.Clean(path) == filepath.Join(dir, name) &&
+				(validMessageImageName(messageImagePrefix(taskID), name) || validMessageImageName("workbench-image-", name)) {
+				names = append(names, name)
+			}
+		}
+		messages[i].Images = names
 	}
 	writeJSON(w, 200, messages)
 }
@@ -173,19 +187,35 @@ func (c *Workflow) ConversationEvents(w http.ResponseWriter, r *http.Request) {
 }
 func (c *Workflow) SendMessage(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Message              string `json:"message"`
-		DiscussionFullAccess bool   `json:"discussionFullAccess"`
+		Message string   `json:"message"`
+		Images  []string `json:"images"`
 		codex.TurnOptions
 	}
-	if !decode(w, r, &req) || !validateTurnOptions(w, req.TurnOptions) {
+	if !decodeLimited(w, r, &req, messageBodyLimit) || !validateTurnOptions(w, req.TurnOptions) {
 		return
 	}
-	req.TurnOptions.DiscussionFullAccess = req.DiscussionFullAccess
+	if len(req.Images) != 0 {
+		paths, err := saveMessageImages(os.Getenv("WORKFLOW_IMAGE_DIR"), r.PathValue("id"), req.Images)
+		if err != nil {
+			writeError(w, 400, "invalid_images", err.Error())
+			return
+		}
+		req.TurnOptions.ImagePaths = paths
+	}
 	if err := c.service.Send(r.Context(), r.PathValue("id"), req.Message, req.TurnOptions); err != nil {
+		removeMessageImages(req.TurnOptions.ImagePaths)
 		writeError(w, 409, "codex_error", err.Error())
 		return
 	}
-	writeJSON(w, 202, map[string]bool{"accepted": true})
+	response := map[string]any{"accepted": true}
+	if len(req.TurnOptions.ImagePaths) > 0 {
+		names := make([]string, 0, len(req.TurnOptions.ImagePaths))
+		for _, path := range req.TurnOptions.ImagePaths {
+			names = append(names, filepath.Base(path))
+		}
+		response["images"] = names
+	}
+	writeJSON(w, 202, response)
 }
 
 func validateTurnOptions(w http.ResponseWriter, options codex.TurnOptions) bool {
@@ -280,9 +310,18 @@ func (c *Workflow) setTaskArchived(w http.ResponseWriter, r *http.Request, archi
 	})
 }
 func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	return decodeLimited(w, r, dst, 1<<20)
+}
+
+func decodeLimited(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	defer r.Body.Close()
 	if err := jsonNewDecoder(r.Body).Decode(dst); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, 413, "request_too_large", "请求内容超过大小限制")
+			return false
+		}
 		writeError(w, 400, "invalid_json", "请求内容无效")
 		return false
 	}

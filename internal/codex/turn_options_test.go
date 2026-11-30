@@ -29,8 +29,9 @@ func TestTurnSendsReasoningEffortWithCollaborationMode(t *testing.T) {
 		ID     string `json:"id"`
 		Method string `json:"method"`
 		Params struct {
-			ServiceTier    string `json:"serviceTier"`
-			ApprovalPolicy string `json:"approvalPolicy"`
+			ServiceTier    string              `json:"serviceTier"`
+			Input          []map[string]string `json:"input"`
+			ApprovalPolicy string              `json:"approvalPolicy"`
 			SandboxPolicy  struct {
 				Type string `json:"type"`
 			} `json:"sandboxPolicy"`
@@ -57,6 +58,7 @@ func TestTurnSendsReasoningEffortWithCollaborationMode(t *testing.T) {
 	})
 
 	options := TurnOptions{
+		ImagePaths:      []string{"/tmp/example.png"},
 		Model:           "gpt-6.2-sol",
 		ReasoningEffort: "max",
 		ServiceTier:     "priority",
@@ -65,9 +67,13 @@ func TestTurnSendsReasoningEffortWithCollaborationMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	mode := request.Params.CollaborationMode
-	if request.Method != "turn/start" || mode.Mode != "plan" || mode.Settings["model"] != "gpt-6.2-sol" ||
+	if request.Method != "turn/start" || mode.Mode != "default" || mode.Settings["model"] != "gpt-6.2-sol" ||
 		mode.Settings["reasoning_effort"] != "max" || request.Params.ServiceTier != "priority" {
 		t.Fatalf("unexpected Plan turn parameters: %+v", request.Params)
+	}
+	if len(request.Params.Input) != 2 || request.Params.Input[1]["type"] != "localImage" ||
+		request.Params.Input[1]["path"] != options.ImagePaths[0] {
+		t.Fatalf("image was not passed to Codex: %+v", request.Params.Input)
 	}
 
 	if err := Send(threadID, "Phase: development.", Callbacks{}); err != nil {
@@ -76,6 +82,9 @@ func TestTurnSendsReasoningEffortWithCollaborationMode(t *testing.T) {
 	mode = request.Params.CollaborationMode
 	if mode.Mode != "default" || mode.Settings["reasoning_effort"] != "max" {
 		t.Fatalf("follow-up turn lost its reasoning effort: %+v", mode)
+	}
+	if len(request.Params.Input) != 1 {
+		t.Fatalf("previous attachment leaked into next turn: %+v", request.Params.Input)
 	}
 
 	if err := SendWithOptions(threadID, "Phase: development.", Callbacks{}, TurnOptions{

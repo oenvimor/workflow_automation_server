@@ -1,11 +1,48 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
+	"workflow-automation/internal/codex"
 	"workflow-automation/internal/domain"
 )
+
+type riskReleaseStore struct {
+	recoveryStore
+	releaseRisks []domain.Risk
+	stop         error
+}
+
+func (s *riskReleaseStore) SetPhaseAndResult(_ context.Context, _, phase, _ string, result map[string]any) error {
+	if phase == "release" {
+		s.releaseRisks = risksFrom(result)
+	}
+	return s.stop
+}
+
+func TestConfirmPendingRisksStartsReleaseInSameRequest(t *testing.T) {
+	t.Setenv("WORKFLOW_RELEASE_SQL_CHECK_CMD", "")
+	t.Setenv("WORKFLOW_RELEASE_CONFIG_CHECK_CMD", "")
+	task := &domain.Task{
+		ID: "task", Phase: "risk_review", Status: "waiting_user", CodexThreadID: "test-risk-confirm",
+		Result: map[string]any{"risks": []domain.Risk{{ID: "a", Status: "pending"}, {ID: "b", Status: "pending"}}},
+	}
+	stop := errors.New("stop before launching release")
+	store := &riskReleaseStore{recoveryStore: recoveryStore{task: task}, stop: stop}
+	workflow := New(store)
+	action := domain.ApprovalAction{Action: "confirm", RiskDecisions: []domain.RiskDecision{{RiskID: "a", Action: "accept"}}}
+	if err := workflow.Approve(context.Background(), task.ID, action, codex.TurnOptions{}); err == nil || len(store.releaseRisks) != 0 {
+		t.Fatalf("partial acceptance reached release: %v, %v", err, store.releaseRisks)
+	}
+	action.RiskDecisions = append(action.RiskDecisions, domain.RiskDecision{RiskID: "b", Action: "accept"})
+	err := workflow.Approve(context.Background(), task.ID, action, codex.TurnOptions{})
+	if !errors.Is(err, stop) || len(store.releaseRisks) != 2 || store.releaseRisks[0].Status != "accepted" || store.releaseRisks[1].Status != "accepted" {
+		t.Fatalf("release did not receive the accepted risks: %v, %v", err, store.releaseRisks)
+	}
+}
 
 func TestApplyRiskDecisionsAllowsFixWithUnansweredRisk(t *testing.T) {
 	risks := []domain.Risk{

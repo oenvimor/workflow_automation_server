@@ -6,9 +6,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"workflow-automation/internal/domain"
 )
 
 func TestReleaseGitPausesForConflictAndResumesAfterMerge(t *testing.T) {
+	t.Setenv("LC_ALL", "C")
 	ctx := context.Background()
 	dir := t.TempDir()
 	remote := filepath.Join(dir, "remote.git")
@@ -55,7 +58,7 @@ func TestReleaseGitPausesForConflictAndResumesAfterMerge(t *testing.T) {
 	result := map[string]any{}
 	update := func(string) error { return nil }
 	w := &Workflow{}
-	waiting, err := w.releaseGitRepository(ctx, repo, releaseRepo, result, update)
+	waiting, err := w.releaseGitRepository(ctx, repo, releaseRepo, result, "发布已审核改动", update)
 	if err != nil || !waiting || releaseRepo.Done {
 		t.Fatalf("expected release to wait for review, got waiting=%t, err=%v", waiting, err)
 	}
@@ -79,8 +82,11 @@ func TestReleaseGitPausesForConflictAndResumesAfterMerge(t *testing.T) {
 		t.Fatalf("non-conflicting index changed: %q, %v", hash, err)
 	}
 	run(releaseRepo.Worktree, "commit", "--no-edit")
+	if subject := run(releaseRepo.Worktree, "log", "-1", "--format=%s"); !strings.HasPrefix(subject, "Merge commit ") {
+		t.Fatalf("expected Git's default merge subject after resolving conflicts, got %q", subject)
+	}
 	releaseRepo.Merged = run(releaseRepo.Worktree, "rev-parse", "HEAD")
-	waiting, err = w.releaseGitRepository(ctx, repo, releaseRepo, result, update)
+	waiting, err = w.releaseGitRepository(ctx, repo, releaseRepo, result, "发布已审核改动", update)
 	if err != nil || waiting || !releaseRepo.Done {
 		t.Fatalf("expected release to finish after approval, got waiting=%t, err=%v", waiting, err)
 	}
@@ -108,6 +114,7 @@ func TestReleaseCommandPreservesDeploymentArgumentBoundaries(t *testing.T) {
 }
 
 func TestTalkinReleaseStagesWholeTreeAndReturnsToFeature(t *testing.T) {
+	t.Setenv("LC_ALL", "C")
 	ctx := context.Background()
 	dir := t.TempDir()
 	remote, repo := filepath.Join(dir, "remote.git"), filepath.Join(dir, "talkingo")
@@ -125,9 +132,7 @@ func TestTalkinReleaseStagesWholeTreeAndReturnsToFeature(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	fakeCodex := filepath.Join(dir, "codex")
-	write(fakeCodex, "#!/bin/sh\nprintf 'feat: release reviewed worktree\\n'")
-	t.Setenv("CODEX_BIN", fakeCodex)
+	t.Setenv("CODEX_BIN", filepath.Join(dir, "不存在的-codex"))
 	run(dir, "init", "--bare", remote)
 	run(dir, "init", "-b", "dev", repo)
 	run(repo, "config", "user.name", "Release Test")
@@ -136,8 +141,12 @@ func TestTalkinReleaseStagesWholeTreeAndReturnsToFeature(t *testing.T) {
 	write(filepath.Join(repo, "tracked.txt"), "baseline")
 	run(repo, "add", ".")
 	run(repo, "commit", "-m", "baseline")
+	run(repo, "branch", "feature")
+	write(filepath.Join(repo, "dev-only.txt"), "dev change")
+	run(repo, "add", "dev-only.txt")
+	run(repo, "commit", "-m", "dev change")
 	run(repo, "push", "-u", "origin", "dev")
-	run(repo, "switch", "-c", "feature")
+	run(repo, "switch", "feature")
 	write(filepath.Join(repo, "tracked.txt"), "staged value")
 	run(repo, "add", ".")
 	write(filepath.Join(repo, "tracked.txt"), "latest value")
@@ -145,7 +154,9 @@ func TestTalkinReleaseStagesWholeTreeAndReturnsToFeature(t *testing.T) {
 
 	releaseRepo := &releaseRepository{Path: ".", StageAll: true}
 	var progress []string
-	waiting, err := (&Workflow{}).releaseGitRepository(ctx, repo, releaseRepo, map[string]any{}, func(activity string) error {
+	result := map[string]any{"approvedPlanSummary": "更新已审核的发布流程\n方案详情", "developmentSummary": "实现上线流程"}
+	message := releaseCommitMessage(domain.Task{}, result)
+	waiting, err := (&Workflow{}).releaseGitRepository(ctx, repo, releaseRepo, result, message, func(activity string) error {
 		progress = append(progress, activity)
 		return nil
 	})
@@ -161,8 +172,11 @@ func TestTalkinReleaseStagesWholeTreeAndReturnsToFeature(t *testing.T) {
 	if got := run(remote, "show", "dev:new.txt"); got != "new file" {
 		t.Fatalf("untracked file missing: %s", got)
 	}
-	if got := run(remote, "log", "-1", "--format=%s", "feature"); got != "发布已审核改动" {
-		t.Fatalf("English subject was not replaced by the Chinese fallback: %s", got)
+	if got := run(remote, "log", "-1", "--format=%s", "feature"); got != "更新已审核的发布流程" {
+		t.Fatalf("expected the stored plan summary as the commit subject, got %q", got)
+	}
+	if got := run(remote, "log", "-1", "--format=%s", "dev"); !strings.HasPrefix(got, "Merge commit ") {
+		t.Fatalf("expected Git's default merge subject, got %q", got)
 	}
 	actions := strings.Join(progress, "|")
 	if !strings.Contains(actions, "切换到 dev|同步本地 dev|合入 dev|推送已合并的 dev|切回原开发分支 feature") {

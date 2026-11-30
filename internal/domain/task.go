@@ -58,6 +58,7 @@ type RiskDecision struct {
 }
 
 type ApprovalAction struct {
+	ExpectedPhase  string         `json:"expectedPhase,omitempty"`
 	DeploymentArgs *[]string      `json:"deploymentArgs,omitempty"`
 	RiskDecisions  []RiskDecision `json:"riskDecisions,omitempty"`
 	ApprovalID     string         `json:"approvalId,omitempty"`

@@ -48,10 +48,18 @@ func (w *Workflow) OpenDeploymentLog(ctx context.Context, taskID, logID string) 
 	if logID == "" {
 		return nil, os.ErrNotExist
 	}
-	allowed := task.Result["deploymentLogID"] == logID
+	hasAttemptLog := func(attempts any) bool {
+		for _, attempt := range releaseValue[[]map[string]any](attempts) {
+			if attempt["deploymentLogID"] == logID {
+				return true
+			}
+		}
+		return false
+	}
+	allowed := task.Result["deploymentLogID"] == logID || hasAttemptLog(task.Result["releaseAttempts"])
 	if !allowed {
 		for _, round := range releaseValue[[]releaseRound](task.Result["releaseRounds"]) {
-			if round.LogID == logID {
+			if round.LogID == logID || hasAttemptLog(round.Attempts) {
 				allowed = true
 				break
 			}
@@ -77,7 +85,7 @@ var (
 
 var deployMilestone = regexp.MustCompile(`========== \[([a-z0-9-]+)\] (BUILD|PUSH|DONE|ROLLOUT) ==========`)
 
-func recordDeploymentMilestones(step map[string]any, text string) {
+func recordDeploymentMilestones(step map[string]any, text string) bool {
 	milestones := releaseValue[[]string](step["outputMilestones"])
 	previous := len(milestones)
 	for _, line := range strings.Split(text, "\n") {
@@ -116,9 +124,11 @@ func recordDeploymentMilestones(step map[string]any, text string) {
 			milestones = append(milestones, label)
 		}
 	}
-	if len(milestones) != previous {
-		step["outputMilestones"] = milestones
+	if len(milestones) == previous {
+		return false
 	}
+	step["outputMilestones"] = milestones
+	return true
 }
 
 func appendDeploymentActivity(step map[string]any) {
@@ -161,7 +171,7 @@ func (o *deploymentOutput) snapshot(step map[string]any, revision uint64, final 
 		o.pending = nil
 	}
 	if o.revision != revision {
-		for _, key := range []string{"output", "outputTruncated", "outputMilestones", "detailLogIncomplete"} {
+		for _, key := range []string{"output", "outputTruncated", "outputMilestones", "outputMilestoneAt", "detailLogIncomplete"} {
 			if value, ok := o.step[key]; ok {
 				step[key] = value
 			}
@@ -186,7 +196,9 @@ func (o *deploymentOutput) record(text string) {
 			o.step["detailLogIncomplete"] = true
 		}
 	}
-	recordDeploymentMilestones(o.step, text)
+	if recordDeploymentMilestones(o.step, text) {
+		o.step["outputMilestoneAt"] = time.Now().UTC().Format(time.RFC3339Nano)
+	}
 	tail, _ := o.step["output"].(string)
 	tail += text
 	if len(tail) > deploymentLogLimit {

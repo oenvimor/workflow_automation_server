@@ -71,18 +71,18 @@ type UserInputRequest struct {
 }
 
 type TurnOptions struct {
-	ReadOnly             bool   `json:"-"`
-	DiscussionFullAccess bool   `json:"-"`
-	Mode                 string `json:"mode,omitempty"`
-	Model                string `json:"model"`
-	ReasoningEffort      string `json:"reasoningEffort,omitempty"`
-	ServiceTier          string `json:"serviceTier,omitempty"`
+	ImagePaths      []string `json:"-"`
+	Mode            string   `json:"mode,omitempty"`
+	Model           string   `json:"model"`
+	ReasoningEffort string   `json:"reasoningEffort,omitempty"`
+	ServiceTier     string   `json:"serviceTier,omitempty"`
 }
 type Message struct {
-	TurnID string `json:"turnId,omitempty"`
-	Role   string `json:"role"`
-	Text   string `json:"text"`
-	Steps  []Step `json:"steps,omitempty"`
+	TurnID string   `json:"turnId,omitempty"`
+	Role   string   `json:"role"`
+	Text   string   `json:"text"`
+	Steps  []Step   `json:"steps,omitempty"`
+	Images []string `json:"images,omitempty"`
 }
 
 func sortModelsByVersion(models []map[string]any) {
@@ -354,7 +354,6 @@ func SendWithOptions(threadID, prompt string, callbacks Callbacks, options TurnO
 	p.callbacks = callbacks
 	p.mu.Unlock()
 	next := p.turnOptions
-	next.ReadOnly = options.ReadOnly
 	if options.Model != "" && options.Model != next.Model {
 		next.Model = options.Model
 		next.ReasoningEffort = ""
@@ -366,16 +365,18 @@ func SendWithOptions(threadID, prompt string, callbacks Callbacks, options TurnO
 		next.ServiceTier = options.ServiceTier
 	}
 	if turnID != "" {
-		if err := p.steer(threadID, turnID, prompt); err == nil {
+		if err := p.steer(threadID, turnID, prompt, options.ImagePaths); err == nil {
 			p.turnOptions = next
 			return nil
 		} else if p.currentTurnID() == turnID {
 			return err
 		}
 	}
+	next.ImagePaths = options.ImagePaths
 	if err := p.turn(threadID, prompt, next); err != nil {
 		return err
 	}
+	next.ImagePaths = nil
 	p.turnOptions = next
 	return nil
 }
@@ -514,6 +515,7 @@ func appendTurnMessages(messages []Message, turnID, status string, items []json.
 			Content []struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
+				Path string `json:"path"`
 			} `json:"content"`
 		}
 		if json.Unmarshal(rawItem, &item) != nil {
@@ -522,14 +524,18 @@ func appendTurnMessages(messages []Message, turnID, status string, items []json.
 		switch item.Type {
 		case "userMessage":
 			var text strings.Builder
+			var images []string
 			for _, part := range item.Content {
 				if part.Type == "text" {
 					text.WriteString(part.Text)
 				}
+				if part.Type == "localImage" && part.Path != "" {
+					images = append(images, part.Path)
+				}
 			}
-			if text.Len() > 0 {
+			if text.Len() > 0 || len(images) > 0 {
 				flushReply()
-				messages = append(messages, Message{TurnID: turnID, Role: "user", Text: text.String()})
+				messages = append(messages, Message{TurnID: turnID, Role: "user", Text: text.String(), Images: images})
 			}
 		case "agentMessage", "plan":
 			if item.Text != "" {
@@ -989,11 +995,16 @@ func (p *process) write(body []byte) error {
 	_, err := p.input.Write(append(body, '\n'))
 	return err
 }
-func (p *process) turn(threadID, prompt string, options TurnOptions) error {
-	params := map[string]any{"threadId": threadID, "approvalPolicy": "never", "sandboxPolicy": map[string]any{"type": "dangerFullAccess"}, "input": []any{map[string]any{"type": "text", "text": prompt}}}
-	if options.ReadOnly {
-		params["sandboxPolicy"] = map[string]any{"type": "readOnly", "networkAccess": false}
+func turnInput(prompt string, imagePaths []string) []map[string]any {
+	input := []map[string]any{{"type": "text", "text": prompt}}
+	for _, path := range imagePaths {
+		input = append(input, map[string]any{"type": "localImage", "path": path})
 	}
+	return input
+}
+
+func (p *process) turn(threadID, prompt string, options TurnOptions) error {
+	params := map[string]any{"threadId": threadID, "approvalPolicy": "never", "sandboxPolicy": map[string]any{"type": "dangerFullAccess"}, "input": turnInput(prompt, options.ImagePaths)}
 	if options.ServiceTier != "" {
 		params["serviceTier"] = options.ServiceTier
 	}
@@ -1001,15 +1012,11 @@ func (p *process) turn(threadID, prompt string, options TurnOptions) error {
 	p.mu.Lock()
 	p.activePhase = phase
 	p.mu.Unlock()
-	mode := "default"
-	if phase == "plan" || phase == "development_plan" {
-		mode = "plan"
-	}
 	settings := map[string]any{"model": options.Model}
 	if options.ReasoningEffort != "" {
 		settings["reasoning_effort"] = options.ReasoningEffort
 	}
-	params["collaborationMode"] = map[string]any{"mode": mode, "settings": settings}
+	params["collaborationMode"] = map[string]any{"mode": "default", "settings": settings}
 
 	log.Printf("codex app-server: stage=turn_start started thread_id=%s phase=%q model=%q reasoning_effort=%q service_tier=%q", threadID, phase, options.Model, options.ReasoningEffort, options.ServiceTier)
 	raw, err := p.request("turn/start", params)
@@ -1033,16 +1040,11 @@ func (p *process) turn(threadID, prompt string, options TurnOptions) error {
 	return nil
 }
 
-func (p *process) steer(threadID, turnID, prompt string) error {
+func (p *process) steer(threadID, turnID, prompt string, imagePaths []string) error {
 	params := map[string]any{
 		"threadId":       threadID,
 		"expectedTurnId": turnID,
-		"input": []any{
-			map[string]any{
-				"type": "text",
-				"text": prompt,
-			},
-		},
+		"input":          turnInput(prompt, imagePaths),
 	}
 	log.Printf("codex app-server: stage=turn_steer started thread_id=%s turn_id=%s", threadID, turnID)
 	raw, err := p.request("turn/steer", params)

@@ -358,7 +358,7 @@ func (s *Store) ResolveApproval(ctx context.Context, id, status, comment string)
 	return nil
 }
 
-func (s *Store) CompleteApproval(ctx context.Context, approvalID, taskID, approvalStatus, comment, taskPhase, taskStatus string) error {
+func (s *Store) CompleteApproval(ctx context.Context, approvalID, taskID, approvalStatus, comment, taskPhase, taskStatus string, resultUpdates ...map[string]any) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var task taskRecord
 		if err := tx.Clauses(clause.Locking{
@@ -395,6 +395,13 @@ func (s *Store) CompleteApproval(ctx context.Context, approvalID, taskID, approv
 		}
 		if err := tx.Model(&taskRecord{}).Where("id = ?", taskID).Updates(taskUpdates).Error; err != nil {
 			return err
+		}
+
+		if len(resultUpdates) > 0 {
+			if err := tx.Model(&taskRecord{}).Where("id = ?", taskID).
+				Select("result_json").Updates(taskRecord{Result: resultUpdates[0]}).Error; err != nil {
+				return err
+			}
 		}
 
 		event := eventRecord{

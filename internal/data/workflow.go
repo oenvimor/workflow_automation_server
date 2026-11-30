@@ -21,7 +21,7 @@ type WorkflowStore interface {
 	CreateApproval(context.Context, domain.Approval, map[string]any, string) error
 	PendingApproval(context.Context, string) (domain.Approval, error)
 	ResolveApproval(context.Context, string, string, string) error
-	CompleteApproval(context.Context, string, string, string, string, string, string) error
+	CompleteApproval(context.Context, string, string, string, string, string, string, ...map[string]any) error
 	UpdateResult(context.Context, string, map[string]any) error
 	SaveMissingApifoxOverview(context.Context, string, int, string, json.RawMessage) error
 }

@@ -156,7 +156,7 @@ func developmentRevisionResult(task domain.Task, summary string) map[string]any 
 			"deploymentRepairPendingReview", "deploymentRepairReviewSkipped", "deploymentRepairInstructions", "deploymentRepairServices",
 			"deploymentApproved", "deploymentArgs", "releaseStatus", "releaseGitRepositories", "releaseConflict",
 			"releaseBuildComplete", "talkinTestRolloutComplete", "releaseChanges", "report", "fixSummary", "reviewSummary",
-			"changes", "checks", "risks",
+			"changes", "checks", "risks", "skippedPhases", "skippedReleaseConflict",
 		} {
 			delete(result, key)
 		}

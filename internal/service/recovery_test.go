@@ -225,12 +225,12 @@ func TestCompletedTaskCanDiscussReleaseWithoutChangingStatus(t *testing.T) {
 	}
 }
 
-func TestDiscussionFullAccessCannotBypassReleaseState(t *testing.T) {
+func TestConversationCannotBypassActiveReleaseState(t *testing.T) {
 	task := &domain.Task{ID: "task", Phase: "release", Status: "running", CodexThreadID: "test-thread"}
 	w := New(&recoveryStore{task: task})
-	err := w.Send(context.Background(), task.ID, "检查测试服", codex.TurnOptions{DiscussionFullAccess: true})
+	err := w.Send(context.Background(), task.ID, "检查测试服", codex.TurnOptions{})
 	if err == nil || task.Status != "running" {
-		t.Fatalf("full access bypassed release state: status=%q, err=%v", task.Status, err)
+		t.Fatalf("conversation bypassed release state: status=%q, err=%v", task.Status, err)
 	}
 }
 

@@ -2,14 +2,55 @@ package service
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"workflow-automation/internal/codex"
 	"workflow-automation/internal/domain"
 )
+
+type deploymentRetryStore struct {
+	recoveryStore
+	result map[string]any
+	stop   error
+}
+
+func (s *deploymentRetryStore) SetPhaseAndResult(_ context.Context, _, phase, status string, result map[string]any) error {
+	if phase == "release" && status == "running" {
+		s.result = result
+	}
+	return s.stop
+}
+
+func TestRetryDeploymentKeepsParametersAndPreviousSteps(t *testing.T) {
+	t.Setenv("WORKFLOW_RELEASE_DEPLOY_CMD", `["deploy-test"]`)
+	steps := initialReleaseSteps()
+	steps[0]["status"], steps[1]["status"], steps[2]["status"] = "skipped", "success", "failed"
+	steps[2]["error"], steps[2]["output"] = "build failed", "previous output"
+	task := &domain.Task{ID: "task", Phase: "release", Status: "release_failed", CodexThreadID: "test-deployment-retry",
+		Result: map[string]any{"releaseSteps": steps, "deploymentArgs": []string{"--name", "two words"}, "deploymentLogID": "previous-log"}}
+	stop := errors.New("stop before starting deployment")
+	store := &deploymentRetryStore{recoveryStore: recoveryStore{task: task}, stop: stop}
+	err := New(store).Approve(context.Background(), task.ID, domain.ApprovalAction{Action: "retry"}, codex.TurnOptions{})
+	if !errors.Is(err, stop) || store.result["deploymentApproved"] != true ||
+		strings.Join(releaseValue[[]string](store.result["deploymentArgs"]), "|") != "--name|two words" {
+		t.Fatalf("unexpected retry result: %+v, %v", store.result, err)
+	}
+	retried := releaseStepsFrom(store.result["releaseSteps"])
+	if retried[0]["status"] != "skipped" || retried[1]["status"] != "success" || retried[2]["status"] != "pending" || retried[2]["output"] != nil {
+		t.Fatalf("unexpected retry steps: %+v", retried)
+	}
+	history := releaseValue[[]map[string]any](store.result["releaseAttempts"])
+	if len(history) != 1 || history[0]["output"] != "previous output" || history[0]["deploymentLogID"] != "previous-log" ||
+		store.result["deploymentLogID"] == nil || store.result["deploymentLogID"] == "previous-log" {
+		t.Fatalf("missing previous deployment attempt: %+v", history)
+	}
+}
 
 func TestRemoteDeploymentAnalysisKeepsNotificationTextAndMirrorsReport(t *testing.T) {
 	dir := t.TempDir()

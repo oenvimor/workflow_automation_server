@@ -22,7 +22,11 @@ func recordReleaseAttempt(result map[string]any, steps []map[string]any) {
 	for _, step := range steps {
 		switch step["status"] {
 		case "success", "failed", "skipped":
-			history = append(history, copyMap(step))
+			record := copyMap(step)
+			if isDeploymentStep(step) && result["deploymentLogID"] != nil {
+				record["deploymentLogID"] = result["deploymentLogID"]
+			}
+			history = append(history, record)
 		}
 	}
 	if len(history) > 0 {
