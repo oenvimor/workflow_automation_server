@@ -88,7 +88,35 @@ func TestTalkinTestDeploymentRunsBackfillAfterRollout(t *testing.T) {
 		"deploymentArgs":         []string{"system-tag-backfill"},
 	}
 	task := domain.Task{ID: "task", RepositoryPath: dir, Result: result}
-	w := New(&talkinDeploymentStore{recoveryStore{task: &task}})
+	w := New(&talkinDeploymentStore{recoveryStore{task: &task, statuses: map[string]string{}}})
+	checkCLI := filepath.Join(dir, "codex-check")
+	write(checkCLI, "#!/bin/sh\ngrep -q '+package main' || exit 1\nprintf '%s\\n' \"$WORKBENCH_TEST_CHECK\"", 0755)
+	t.Setenv("CODEX_BIN", checkCLI)
+	for _, scenario := range []struct {
+		answer   string
+		decision string
+		auto     bool
+	}{
+		{`{"decision":"none","reason":"正常启动即可"}`, "none", true},
+		{`{"decision":"required","reason":"需要回填","args":["system-tag-backfill"]}`, "required", false},
+		{"invalid", "uncertain", false},
+	} {
+		t.Setenv("WORKBENCH_TEST_CHECK", scenario.answer)
+		task.Phase, task.Status = "release", "running"
+		checkResult := copyMap(result)
+		auto := w.prepareAutomaticDeployment(task, checkResult, initialReleaseSteps(), 2)
+		check := releaseValue[deploymentParameterCheck](checkResult["deploymentParameterCheck"])
+		if auto != scenario.auto || check.Decision != scenario.decision {
+			t.Fatalf("deployment decision = %+v, auto=%t for %q", check, auto, scenario.answer)
+		}
+		if auto && (checkResult["deploymentApproved"] != true || len(releaseValue[[]string](checkResult["deploymentArgs"])) != 0) {
+			t.Fatalf("automatic deployment must use no arguments: %v", checkResult)
+		}
+		if !auto && task.Status != "waiting_user" {
+			t.Fatalf("deployment did not pause for user input: %s", task.Status)
+		}
+		task.Result = result
+	}
 	logPath := filepath.Join(dir, "ssh.log")
 	t.Setenv("TALKIN_TEST_SSH_LOG", logPath)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))

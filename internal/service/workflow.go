@@ -749,6 +749,9 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 				return errors.New("当前发布步骤已变化，请刷新后重试")
 			}
 			if isDeploymentStep(step) {
+				if result["deploymentParameterCheckPending"] == true {
+					return w.beginGitRelease(ctx, task, result)
+				}
 				return w.approveDeployment(ctx, task, action)
 			}
 			recordReleaseAttempt(result, []map[string]any{step})
@@ -1358,6 +1361,8 @@ func (w *Workflow) beginRelease(ctx context.Context, task domain.Task, result ma
 		}
 	}
 	delete(result, "postCompletionRevision")
+	delete(result, "deploymentParameterCheck")
+	delete(result, "deploymentParameterCheckPending")
 	archiveReleaseRound(result)
 	steps := initialReleaseSteps()
 	apiChange, _ := result["apiChange"].(bool)
@@ -1425,13 +1430,8 @@ func (w *Workflow) executeConfiguredRelease(taskID string) {
 			continue
 		}
 		id, _ := step["id"].(string)
-		if isDeploymentStep(step) && result["deploymentApproved"] != true {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			err := w.waitForDeployment(ctx, taskID, result, steps, i)
-			cancel()
-			if err != nil {
-				log.Printf("save deployment wait state task_id=%s err=%v", taskID, err)
-			}
+		if isDeploymentStep(step) && result["deploymentApproved"] != true &&
+			!w.prepareAutomaticDeployment(task, result, steps, i) {
 			return
 		}
 		raw := strings.TrimSpace(os.Getenv(commands[id]))
@@ -1459,6 +1459,7 @@ func (w *Workflow) executeConfiguredRelease(taskID string) {
 				return
 			}
 		case id == "deploy" && len(steps) == 3:
+			task.Result = result
 			operationErr = w.buildAndDeploy(task, result, step)
 		case raw == "":
 			operationErr = errors.New("缺少本机安全配置：" + commands[id])
@@ -1597,6 +1598,7 @@ func (w *Workflow) approveDeployment(ctx context.Context, task domain.Task, acti
 			recordReleaseAttempt(result, []map[string]any{step})
 			delete(result, "deploymentLogID")
 		}
+		delete(result, "deploymentParameterCheckPending")
 		result["deploymentApproved"] = true
 		if result["deploymentLogID"] == nil {
 			result["deploymentLogID"] = uuid.NewString()

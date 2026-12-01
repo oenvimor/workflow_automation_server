@@ -27,6 +27,13 @@ func (s *recoveryStore) SetPhaseAndResult(_ context.Context, id, phase, status s
 	}
 	return nil
 }
+func (s *recoveryStore) UpdateResult(_ context.Context, id string, result map[string]any) error {
+	if s.task != nil && s.task.ID == id {
+		s.task.Result = result
+	}
+	return nil
+}
+
 func (s *recoveryStore) AppendEvent(context.Context, string, string, string) error { return nil }
 func (s *recoveryStore) GetTask(_ context.Context, id string) (domain.Task, error) {
 	if s.task != nil {

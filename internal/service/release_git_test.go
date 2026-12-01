@@ -54,7 +54,7 @@ func TestReleaseGitPausesForConflictAndResumesAfterMerge(t *testing.T) {
 			_, _ = git(ctx, repo, "worktree", "remove", "--force", "--", releaseRepo.Worktree)
 		}
 	}()
-	result := map[string]any{}
+	result := map[string]any{"changes": []change{{File: "feature.txt", Summary: "调整功能分支的业务内容"}}}
 	update := func(string) error { return nil }
 	w := &Workflow{}
 	waiting, err := w.releaseGitRepository(ctx, repo, releaseRepo, result, update)
@@ -200,5 +200,16 @@ func TestTalkinReleaseStagesWholeTreeAndReturnsToFeature(t *testing.T) {
 	actions := strings.Join(progress, "|")
 	if !strings.Contains(actions, "切换到 dev|同步本地 dev|合入 dev|推送已合并的 dev|切回原开发分支 feature") {
 		t.Fatalf("unexpected action order: %s", actions)
+	}
+}
+
+func TestCommitSubjectUsesConcreteChangesForSelectedFiles(t *testing.T) {
+	result := map[string]any{"changes": []change{
+		{File: "talkingo/app/user/repair.go", Summary: "修复重复发放用户奖励"},
+		{File: "talkin_buddy/app/other.go", Summary: "新增房间筛选"},
+	}}
+	subject := releaseFileSummaries("/tmp/talkingo", []string{"app/user/repair.go"}, result)
+	if subject != "修复重复发放用户奖励" || conciseBusinessSubject("更新本次提交的 4 个文件") != "" {
+		t.Fatalf("unexpected business subject %q", subject)
 	}
 }
