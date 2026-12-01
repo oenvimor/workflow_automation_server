@@ -58,13 +58,14 @@ type RiskDecision struct {
 }
 
 type ApprovalAction struct {
-	ExpectedPhase  string         `json:"expectedPhase,omitempty"`
-	DeploymentArgs *[]string      `json:"deploymentArgs,omitempty"`
-	RiskDecisions  []RiskDecision `json:"riskDecisions,omitempty"`
-	ApprovalID     string         `json:"approvalId,omitempty"`
-	Action         string         `json:"action"`
-	Comment        string         `json:"comment"`
-	RiskID         string         `json:"riskId,omitempty"`
-	ReleaseStepID  string         `json:"releaseStepId,omitempty"`
-	PlanReply      string         `json:"planReply,omitempty"`
+	SQLMigrationDigest string         `json:"sqlMigrationDigest,omitempty"`
+	ExpectedPhase      string         `json:"expectedPhase,omitempty"`
+	DeploymentArgs     *[]string      `json:"deploymentArgs,omitempty"`
+	RiskDecisions      []RiskDecision `json:"riskDecisions,omitempty"`
+	ApprovalID         string         `json:"approvalId,omitempty"`
+	Action             string         `json:"action"`
+	Comment            string         `json:"comment"`
+	RiskID             string         `json:"riskId,omitempty"`
+	ReleaseStepID      string         `json:"releaseStepId,omitempty"`
+	PlanReply          string         `json:"planReply,omitempty"`
 }

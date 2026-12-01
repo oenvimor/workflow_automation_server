@@ -16,6 +16,13 @@ type recoveryStore struct {
 }
 
 func (s *recoveryStore) ListTasks(context.Context) ([]domain.Task, error) { return s.tasks, nil }
+func (s *recoveryStore) SetPhase(_ context.Context, id, phase, status string) error {
+	s.statuses[id] = status
+	if s.task != nil && s.task.ID == id {
+		s.task.Phase, s.task.Status = phase, status
+	}
+	return nil
+}
 func (s *recoveryStore) SetStatus(_ context.Context, id, status string) error {
 	s.statuses[id] = status
 	return nil
@@ -143,6 +150,33 @@ func TestDevelopmentPlanDiscussionDoesNotCompleteDevelopment(t *testing.T) {
 	})
 	if got := store.statuses["task"]; got != "waiting_user" {
 		t.Fatalf("stored status = %q, want waiting_user", got)
+	}
+}
+
+func TestDevelopmentCompletionUsesActualAPIChange(t *testing.T) {
+	for _, scenario := range []struct {
+		name      string
+		field     string
+		planned   bool
+		wantAPI   bool
+		wantPhase string
+	}{
+		{"missing", "", false, false, "development"},
+		{"null", `,"apiChange":null`, false, false, "development"},
+		{"changed", `,"apiChange":true`, false, true, "dev_review"},
+		{"unchanged", `,"apiChange":false`, true, false, "dev_review"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			task := &domain.Task{ID: "task", Phase: "development", Status: "running", Result: map[string]any{"apiChange": scenario.planned}}
+			store := &recoveryStore{statuses: map[string]string{}, task: task}
+			New(store).handleTurn(task.ID, codex.TurnResult{
+				Phase: "development", Status: "completed",
+				Text: "开发结果\nWORKFLOW_EVENT: " + `{"type":"development_complete","summary":"开发完成"` + scenario.field + "}",
+			})
+			if task.Phase != scenario.wantPhase || task.Result["apiChange"] != scenario.wantAPI {
+				t.Fatalf("phase=%q apiChange=%v, want %q and %v", task.Phase, task.Result["apiChange"], scenario.wantPhase, scenario.wantAPI)
+			}
+		})
 	}
 }
 

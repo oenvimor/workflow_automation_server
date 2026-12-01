@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -44,6 +45,16 @@ func (w *Workflow) RecoverPausedTasks(ctx context.Context) error {
 		return err
 	}
 	for _, task := range tasks {
+		if task.Result["sqlMigrationInProgress"] != nil && task.ArchivedAt == nil &&
+			!codex.IsActive(task.CodexThreadID) {
+			result := copyMap(task.Result)
+			delete(result, "sqlMigrationInProgress")
+			if err := w.repo.SetPhaseAndResult(ctx, task.ID, task.Phase, "waiting_user", result); err != nil {
+				return err
+			}
+			_ = w.repo.AppendEvent(ctx, task.ID, "system", "工作台重启中断 SQL 迁移，请查看已有执行结果后重新确认")
+			continue
+		}
 		if task.Phase == "release" && task.Status == "running" && task.ArchivedAt == nil &&
 			task.Result["releaseConflict"] != nil && !codex.IsActive(task.CodexThreadID) {
 			w.waitForReleaseConflict(ctx, task, "服务重启中断了冲突处理，可重试自动解决冲突")
@@ -134,7 +145,7 @@ func (w *Workflow) Status(ctx context.Context) (domain.SystemStatus, error) {
 	}, nil
 }
 
-func (w *Workflow) Create(ctx context.Context, path, requirement, implementationApproach string) (domain.Task, error) {
+func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementationApproach string, options codex.TurnOptions) (domain.Task, error) {
 	log.Printf("task create: stage=validate repository_path=%q", path)
 	path = strings.TrimSpace(path)
 	requirement = strings.TrimSpace(requirement)
@@ -161,8 +172,15 @@ func (w *Workflow) Create(ctx context.Context, path, requirement, implementation
 	}
 	now := time.Now().UTC()
 	result := map[string]any{"summary": "", "apiChange": false, "approvedPlan": "", "changes": []any{}, "checks": []any{}, "risks": []any{}, "releaseSteps": initialReleaseSteps(), "report": nil}
+	if len(options.ImagePaths) > 0 {
+		names := make([]string, 0, len(options.ImagePaths))
+		for _, path := range options.ImagePaths {
+			names = append(names, filepath.Base(path))
+		}
+		result["initialImageNames"] = names
+	}
 	task := domain.Task{
-		ID:                     uuid.NewString(),
+		ID:                     id,
 		Title:                  title,
 		RepositoryPath:         path,
 		Description:            requirement,
@@ -210,7 +228,7 @@ func (w *Workflow) Create(ctx context.Context, path, requirement, implementation
 			log.Printf("task create: task_id=%s stage=persist_codex_thread complete", task.ID)
 			log.Printf("task create: task_id=%s stage=send_initial_prompt started thread_id=%s", task.ID, thread)
 			w.conversationStreams.markPlanTurn(task.ID)
-			if err = codex.Send(thread, workflowPrompt("plan", initialPlanContext(requirement, implementationApproach)), w.callbacks(task.ID)); err != nil {
+			if err = codex.SendWithOptions(thread, workflowPrompt("plan", initialPlanContext(requirement, implementationApproach)), w.callbacks(task.ID), options); err != nil {
 				w.conversationStreams.clearPlanTurn(task.ID)
 				log.Printf("task create: task_id=%s stage=send_initial_prompt failed err=%v", task.ID, err)
 				if updateErr := w.repo.SetStatus(ctx, task.ID, "codex_error"); updateErr != nil {
@@ -228,7 +246,7 @@ func (w *Workflow) Create(ctx context.Context, path, requirement, implementation
 	createdTask, err := w.repo.GetTask(ctx, task.ID)
 	if err != nil {
 		log.Printf("task create: task_id=%s stage=load_created_task failed err=%v", task.ID, err)
-		return domain.Task{}, err
+		return task, err
 	}
 	log.Printf("task create: task_id=%s stage=complete status=%s", task.ID, createdTask.Status)
 	return withExecutionState(createdTask), nil
@@ -342,7 +360,22 @@ func (w *Workflow) Get(ctx context.Context, id string) (domain.Task, error) {
 			}
 		}
 	}
+	if task.Result["sqlMigrationApplied"] != nil && (task.Phase == "dev_review" || task.Phase == "risk_review") &&
+		verifySQLMigration(task.RepositoryPath, task.Result) != nil {
+		delete(task.Result, "sqlMigrationApplied")
+	}
 	return withExecutionState(task), err
+}
+
+func (w *Workflow) advanceAcceptedDevelopment(ctx context.Context, task domain.Task, options codex.TurnOptions, run *developmentRun) error {
+	if task.Result["deploymentRepairPendingReview"] == true {
+		return w.beginRelease(ctx, task, deploymentRepairReleaseResult(task.Result))
+	}
+	if err := w.repo.SetPhase(ctx, task.ID, "code_review", "running"); err != nil {
+		return err
+	}
+	task.Phase, task.Status = "code_review", "running"
+	return w.startCodexPhase(ctx, task, options, run)
 }
 
 func withExecutionState(task domain.Task) domain.Task {
@@ -395,8 +428,8 @@ func (w *Workflow) SetArchived(ctx context.Context, id string, archived bool) er
 
 func (w *Workflow) Send(ctx context.Context, id, message string, options codex.TurnOptions) error {
 	message = strings.TrimSpace(message)
-	if message == "" {
-		return errors.New("指令不能为空")
+	if message == "" && len(options.ImagePaths) == 0 {
+		return errors.New("请输入指令或添加图片")
 	}
 	run := w.conversationStreams.developmentRun(id)
 	run.mu.Lock()
@@ -407,6 +440,9 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 	}
 	if task.Status == "archived" {
 		return errors.New("任务已归档，请先恢复后再发送指令")
+	}
+	if task.Result["sqlMigrationInProgress"] != nil {
+		return errors.New("Codex 正在执行测试库 SQL 迁移，请等待本轮结束")
 	}
 	phase := task.Phase
 	inPlan := phase == "plan" || phase == "plan_review"
@@ -491,11 +527,14 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 	}
 	action.Action = strings.TrimSpace(action.Action)
 	action.Comment = strings.TrimSpace(action.Comment)
-	if task.CodexThreadID == "" && task.Phase != "release" && action.Action != "confirm" && action.Action != "skip_release_step" && action.Action != "skip_phase" && action.Action != "retry_phase" && action.Action != "start_release_step" {
+	if task.CodexThreadID == "" && task.Phase != "release" && action.Action != "confirm" && action.Action != "skip_release_step" && action.Action != "skip_phase" && action.Action != "retry_phase" && action.Action != "start_release_step" && action.Action != "confirm_sql_migration" {
 		return errors.New("任务没有可继续的 Codex 会话")
 	}
 	if task.Status == "archived" || task.ArchivedAt != nil {
 		return errors.New("任务已归档，请先恢复后再审批")
+	}
+	if action.Action == "confirm_sql_migration" {
+		return w.confirmSQLMigration(ctx, id, action.SQLMigrationDigest, options)
 	}
 	if action.Action == "skip_phase" || action.Action == "retry_phase" {
 		return w.controlPhase(ctx, id, action, options)
@@ -552,12 +591,25 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			run := w.conversationStreams.developmentRun(id)
 			run.mu.Lock()
 			defer run.mu.Unlock()
+			task, err = w.repo.GetTask(ctx, id)
+			if err != nil {
+				return err
+			}
+			if task.Approval == nil || task.Approval.ID != approval.ID || task.ArchivedAt != nil || codex.IsActive(task.CodexThreadID) {
+				return errors.New("待确认方案已变化，请刷新任务后再继续")
+			}
+			branch, err := w.prepareDevelopmentBranch(ctx, task, approval.Reason)
+			if err != nil {
+				return err
+			}
 			result := copyMap(task.Result)
 			result["approvedPlan"] = result["summary"]
 			result["approvedPlanSummary"] = approval.Reason
+			result["developmentBranch"] = branch
 			if err := w.repo.CompleteApproval(ctx, approval.ID, id, "approved", action.Comment, "development", "running", result); err != nil {
 				return err
 			}
+			_ = w.repo.AppendEvent(ctx, id, "system", "已切换到开发分支："+branch)
 			task.Phase, task.Status, task.Result = "development", "running", result
 			return w.startCodexPhase(ctx, task, options, run)
 		case "request_changes":
@@ -597,14 +649,15 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 		if task.Phase != "dev_review" || task.Status != "waiting_user" || task.ArchivedAt != nil || codex.IsActive(task.CodexThreadID) {
 			return errors.New("请等待开发结果审核回合结束后再验收")
 		}
-		if task.Result["deploymentRepairPendingReview"] == true {
-			return w.beginRelease(ctx, task, deploymentRepairReleaseResult(task.Result))
+		if verifySQLMigration(task.RepositoryPath, task.Result) != nil {
+			if task.Result["sqlMigrationPendingAcceptance"] == true {
+				return nil
+			}
+			result := copyMap(task.Result)
+			result["sqlMigrationPendingAcceptance"] = true
+			return w.repo.UpdateResult(ctx, id, result)
 		}
-		if err := w.repo.SetPhase(ctx, id, "code_review", "running"); err != nil {
-			return err
-		}
-		task.Phase, task.Status = "code_review", "running"
-		return w.startCodexPhase(ctx, task, options, run)
+		return w.advanceAcceptedDevelopment(ctx, task, options, run)
 	case "risk_review":
 		run := w.conversationStreams.developmentRun(id)
 		run.mu.Lock()
@@ -1034,7 +1087,7 @@ func (w *Workflow) callbacks(taskID string) codex.Callbacks {
 }
 
 func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
-	if turn.Phase == releaseQAPhase {
+	if turn.Phase == releaseQAPhase || turn.Phase == sqlMigrationPhase {
 		return
 	}
 	log.Printf("task workflow: task_id=%s stage=codex_turn_completed status=%s has_error=%t", taskID, turn.Status, turn.Error != "")
@@ -1220,15 +1273,19 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			w.invalidEvent(ctx, taskID)
 			return
 		}
+		if event.APIChange == nil {
+			_ = w.repo.AppendEvent(ctx, taskID, "system", "开发完成事件缺少 apiChange，请核对接口变更后重新提交")
+			w.continueDevelopment(ctx, task, run)
+			return
+		}
 		result := copyMap(task.Result)
 		run.remaining = 0
 		delete(result, "developmentCheckpoint")
 		applyCompletedRevision(result, event.RevisedPlan)
 		result["developmentSummary"] = event.Summary
 		result["developmentReport"] = developmentReport(event)
-		if (result["deploymentRepairPendingReview"] == true || result["postCompletionRevision"] == true) && event.APIChange {
-			result["apiChange"] = true
-		}
+		updateSQLMigration(result, event.SQLMigration, true)
+		result["apiChange"] = *event.APIChange
 		recordReleaseChanges(result, event.Changes)
 		result["changes"] = event.Changes
 		if err = w.repo.UpdateResult(ctx, taskID, result); err != nil {
@@ -1247,6 +1304,7 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 		}
 		result := copyMap(task.Result)
 		result["reviewSummary"] = event.Summary
+		updateSQLMigration(result, event.SQLMigration, false)
 		result["checks"] = event.Checks
 		for i := range event.Risks {
 			if event.Risks[i].ID == "" {
@@ -1271,9 +1329,16 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			w.invalidEvent(ctx, taskID)
 			return
 		}
+		if event.APIChange == nil {
+			_ = w.repo.AppendEvent(ctx, taskID, "system", "修复完成事件缺少 apiChange，请核对接口变更后重新提交")
+			w.continueDevelopment(ctx, task, run)
+			return
+		}
 		result := copyMap(task.Result)
+		result["apiChange"] = *event.APIChange
 		result["developmentSummary"] = event.Summary
 		result["developmentReport"] = developmentReport(event)
+		updateSQLMigration(result, event.SQLMigration, true)
 		if event.Changes != nil {
 			recordReleaseChanges(result, event.Changes)
 			result["changes"] = event.Changes
@@ -1326,7 +1391,9 @@ func (w *Workflow) savePlanForReview(ctx context.Context, task domain.Task, even
 	delete(result, "planOutputRetry")
 	delete(result, "pendingPlanRevision")
 	result["summary"] = plan
-	result["apiChange"] = event.APIChange
+	if event.APIChange != nil {
+		result["apiChange"] = *event.APIChange
+	}
 	return w.repo.CreateApproval(ctx, domain.Approval{
 		ID:     uuid.NewString(),
 		TaskID: task.ID,
@@ -1338,6 +1405,9 @@ func (w *Workflow) savePlanForReview(ctx context.Context, task domain.Task, even
 }
 
 func (w *Workflow) beginRelease(ctx context.Context, task domain.Task, result map[string]any) error {
+	if err := verifySQLMigration(task.RepositoryPath, result); err != nil {
+		return err
+	}
 	checks := []struct {
 		env   string
 		label string
@@ -1525,7 +1595,7 @@ func (w *Workflow) completeRelease(ctx context.Context, task domain.Task, result
 			break
 		}
 	}
-	result["report"] = map[string]any{"requirement": task.Description, "approvedPlan": result["approvedPlan"], "developmentSummary": result["developmentSummary"], "changes": result["changes"], "checks": result["checks"], "reviewSummary": result["reviewSummary"], "risks": result["risks"], "releaseSteps": steps, "skippedPhases": result["skippedPhases"], "completedAt": time.Now().UTC().Format(time.RFC3339)}
+	result["report"] = map[string]any{"requirement": task.Description, "approvedPlan": result["approvedPlan"], "developmentSummary": result["developmentSummary"], "developmentReport": result["developmentReport"], "changes": result["changes"], "checks": result["checks"], "reviewSummary": result["reviewSummary"], "risks": result["risks"], "releaseSteps": steps, "skippedPhases": result["skippedPhases"], "completedAt": time.Now().UTC().Format(time.RFC3339)}
 	if err := w.repo.SetPhaseAndResult(ctx, task.ID, "done", "completed", result); err != nil {
 		return err
 	}

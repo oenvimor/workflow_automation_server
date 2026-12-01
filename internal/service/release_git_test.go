@@ -213,3 +213,17 @@ func TestCommitSubjectUsesConcreteChangesForSelectedFiles(t *testing.T) {
 		t.Fatalf("unexpected business subject %q", subject)
 	}
 }
+
+func TestConciseBusinessSubjectKeepsOneSentence(t *testing.T) {
+	tests := map[string]string{
+		"修复版本范围。补充技术细节":      "修复版本范围",
+		"修复版本范围；补充技术细节":      "修复版本范围",
+		"支持 1.10.0 版本。补充第二句": "支持 1.10.0 版本",
+		"修复发布流程\n\n详细正文":     "修复发布流程",
+	}
+	for input, want := range tests {
+		if got := conciseBusinessSubject(input); got != want {
+			t.Errorf("conciseBusinessSubject(%q) = %q, want %q", input, got, want)
+		}
+	}
+}

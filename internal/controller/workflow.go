@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"workflow-automation/internal/codex"
 	"workflow-automation/internal/domain"
@@ -64,17 +65,31 @@ func (c *Workflow) ListTasks(w http.ResponseWriter, r *http.Request) {
 func (c *Workflow) CreateTask(w http.ResponseWriter, r *http.Request) {
 	log.Printf("http create_task: stage=request_received")
 	var req struct {
-		RepositoryPath         string `json:"repositoryPath"`
-		Requirement            string `json:"requirement"`
-		ImplementationApproach string `json:"implementationApproach"`
+		RepositoryPath         string   `json:"repositoryPath"`
+		Requirement            string   `json:"requirement"`
+		ImplementationApproach string   `json:"implementationApproach"`
+		Images                 []string `json:"images"`
 	}
-	if !decode(w, r, &req) {
+	if !decodeLimited(w, r, &req, messageBodyLimit) {
 		log.Printf("http create_task: stage=decode failed")
 		return
 	}
 	log.Printf("http create_task: stage=service_create started")
-	t, err := c.service.Create(r.Context(), req.RepositoryPath, req.Requirement, req.ImplementationApproach)
+	id := uuid.NewString()
+	var options codex.TurnOptions
+	if len(req.Images) > 0 {
+		paths, err := saveMessageImages(os.Getenv("WORKFLOW_IMAGE_DIR"), id, req.Images)
+		if err != nil {
+			writeError(w, 400, "invalid_images", err.Error())
+			return
+		}
+		options.ImagePaths = paths
+	}
+	t, err := c.service.Create(r.Context(), id, req.RepositoryPath, req.Requirement, req.ImplementationApproach, options)
 	if err != nil {
+		if t.ID == "" {
+			removeMessageImages(options.ImagePaths)
+		}
 		log.Printf("http create_task: stage=service_create failed err=%v", err)
 		status := 400
 		code := "validation_error"
@@ -272,6 +287,16 @@ func (c *Workflow) AccountRateLimits(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, limits)
 }
+func (c *Workflow) SQLMigrationPreview(w http.ResponseWriter, r *http.Request) {
+	preview, err := c.service.SQLMigrationPreview(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeError(w, 409, "sql_migration_preview_error", err.Error())
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, preview)
+}
+
 func (c *Workflow) Approval(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		domain.ApprovalAction

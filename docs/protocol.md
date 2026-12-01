@@ -45,15 +45,16 @@ WORKFLOW_EVENT: <json>
 ```
 
 - `summary`：方案摘要，作为「方案审核」展示内容与开发依据。
-- `apiChange`：是否涉及 API 变更，决定发布阶段是否执行 Apifox 文档更新。
+- `apiChange`：方案阶段的接口变更预判，发布以实际开发或修复完成时的申报为准。
 
 ### 2.2 development_complete
 
 ```json
-{"type":"development_complete","summary":"开发总结","changes":[{"file":"src/x.go","summary":"修改说明"}]}
+{"type":"development_complete","summary":"开发总结","apiChange":true,"changes":[{"file":"src/x.go","summary":"修改说明"}]}
 ```
 
 - `changes`：代码改动列表。
+- `apiChange`：`development_complete` 和 `fix_complete` 必须显式提供布尔值，按本轮待发布的全部实际改动判断。已有接口的请求或响应字段变更也应标记为 `true`。缺失时留在开发阶段并请求重新提交。
 
 ### 2.3 review_complete
 

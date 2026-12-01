@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -133,6 +135,14 @@ func (w *Workflow) startCodexPhase(ctx context.Context, task domain.Task, option
 		request = "请审查本任务当前代码差异。\n" + request
 	}
 	if phase == "plan" {
+		directory := os.Getenv("WORKFLOW_IMAGE_DIR")
+		if filepath.IsAbs(directory) {
+			for _, name := range releaseValue[[]string](task.Result["initialImageNames"]) {
+				if strings.HasPrefix(name, "workbench-image-") && filepath.Base(name) == name {
+					options.ImagePaths = append(options.ImagePaths, filepath.Join(directory, name))
+				}
+			}
+		}
 		if revision, _ := task.Result["pendingPlanRevision"].(string); revision != "" {
 			request = "请根据以下审核意见调整方案：\n" + revision + "\n\n" + request
 		}
