@@ -60,9 +60,10 @@ func TestStepReplayAndFinalSummary(t *testing.T) {
 	hub.publish("task", ConversationUpdate{Type: "delta", Text: "progress text"})
 	hub.publish("task", ConversationUpdate{Type: "step", Step: &codex.Step{ID: "cmd", Label: "run command", Status: "running"}})
 	hub.publish("task", ConversationUpdate{Type: "step", Step: &codex.Step{ID: "cmd", Label: "run command", Status: "completed"}})
+	hub.publish("task", ConversationUpdate{Type: "final_answer"})
 	replay, _, cancel := hub.subscribe("task")
 	defer cancel()
-	if len(replay) != 1 || replay[0].Completed || len(replay[0].Steps) != 1 || replay[0].Steps[0].Status != "completed" {
+	if len(replay) != 1 || replay[0].Completed || !replay[0].FinalAnswer || len(replay[0].Steps) != 1 || replay[0].Steps[0].Status != "completed" {
 		t.Fatalf("bad active replay: %+v", replay)
 	}
 	hub.publish("task", ConversationUpdate{Type: "turn_completed", Text: "final summary"})
@@ -74,7 +75,7 @@ func TestStepReplayAndFinalSummary(t *testing.T) {
 	hub.publish("task", ConversationUpdate{Type: "turn_started"})
 	replay, _, cancel3 := hub.subscribe("task")
 	defer cancel3()
-	if len(replay[0].Steps) != 0 {
-		t.Fatal("steps leaked from previous turn")
+	if len(replay[0].Steps) != 0 || replay[0].FinalAnswer {
+		t.Fatal("execution or final answer state leaked from previous turn")
 	}
 }

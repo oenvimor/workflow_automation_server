@@ -9,16 +9,17 @@ import (
 
 // ConversationUpdate carries one assistant turn update to an open workbench session.
 type ConversationUpdate struct {
-	CreatedAt  *time.Time              `json:"createdAt,omitempty"`
-	RequestID  string                  `json:"-"`
-	Restarting bool                    `json:"restarting"`
-	Steps      []codex.Step            `json:"steps,omitempty"`
-	Step       *codex.Step             `json:"step,omitempty"`
-	Status     string                  `json:"status,omitempty"`
-	Type       string                  `json:"type"`
-	Text       string                  `json:"text,omitempty"`
-	Completed  bool                    `json:"completed,omitempty"`
-	UserInput  *codex.UserInputRequest `json:"userInput,omitempty"`
+	CreatedAt   *time.Time              `json:"createdAt,omitempty"`
+	RequestID   string                  `json:"-"`
+	Restarting  bool                    `json:"restarting"`
+	Steps       []codex.Step            `json:"steps,omitempty"`
+	Step        *codex.Step             `json:"step,omitempty"`
+	Status      string                  `json:"status,omitempty"`
+	Type        string                  `json:"type"`
+	Text        string                  `json:"text,omitempty"`
+	FinalAnswer bool                    `json:"finalAnswer,omitempty"`
+	Completed   bool                    `json:"completed,omitempty"`
+	UserInput   *codex.UserInputRequest `json:"userInput,omitempty"`
 }
 
 type conversationHub struct {
@@ -32,6 +33,7 @@ type conversationState struct {
 	restarting           bool
 	steps                []codex.Step
 	active               bool
+	finalAnswer          bool
 	planTurnPending      bool
 	planContinuationSent bool
 	currentText          strings.Builder
@@ -56,7 +58,7 @@ func (h *conversationHub) publish(taskID string, update ConversationUpdate) {
 		now := time.Now().UTC()
 		update.CreatedAt = &now
 		state.messageTime = update.CreatedAt
-	case "step", "delta":
+	case "step", "delta", "final_answer":
 		if state.messageTime == nil {
 			now := time.Now().UTC()
 			state.messageTime = &now
@@ -100,8 +102,11 @@ func (h *conversationHub) publish(taskID string, update ConversationUpdate) {
 		state.restarting = update.Restarting
 	case "turn_started":
 		state.steps = nil
+		state.finalAnswer = false
 		state.active = true
 		state.currentText.Reset()
+	case "final_answer":
+		state.finalAnswer = true
 	case "delta":
 		if !state.active {
 			state.active = true
@@ -189,11 +194,12 @@ func (h *conversationHub) subscribe(taskID string) ([]ConversationUpdate, <-chan
 	var replay []ConversationUpdate
 	if state.active {
 		replay = append(replay, ConversationUpdate{
-			Type:       "turn_snapshot",
-			CreatedAt:  state.messageTime,
-			Restarting: state.restarting,
-			Text:       state.currentText.String(),
-			Steps:      append([]codex.Step(nil), state.steps...),
+			Type:        "turn_snapshot",
+			CreatedAt:   state.messageTime,
+			Restarting:  state.restarting,
+			FinalAnswer: state.finalAnswer,
+			Text:        state.currentText.String(),
+			Steps:       append([]codex.Step(nil), state.steps...),
 		})
 	} else {
 		replay = append(replay, ConversationUpdate{

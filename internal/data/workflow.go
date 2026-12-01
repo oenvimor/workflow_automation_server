@@ -16,7 +16,13 @@ type WorkflowStore interface {
 	SetStatus(context.Context, string, string) error
 	SetPhase(context.Context, string, string, string) error
 	SetPhaseAndResult(context.Context, string, string, string, map[string]any) error
-	SetArchived(context.Context, string, bool) error
+	SetArchived(context.Context, string, bool, string) error
+	MoveArchivedTask(context.Context, string, string) error
+	ListArchiveGroups(context.Context) ([]domain.ArchiveGroup, error)
+	CreateArchiveGroup(context.Context, domain.ArchiveGroup) error
+	RenameArchiveGroup(context.Context, string, string) error
+	DeleteArchiveGroup(context.Context, string) error
+	ReorderArchiveGroups(context.Context, string, []string) error
 	AppendEvent(context.Context, string, string, string) error
 	CreateApproval(context.Context, domain.Approval, map[string]any, string) error
 	PendingApproval(context.Context, string) (domain.Approval, error)

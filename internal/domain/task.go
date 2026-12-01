@@ -1,6 +1,27 @@
 package domain
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+const DefaultArchiveGroupID = "default"
+
+var (
+	ErrTaskNotArchived           = errors.New("只有已归档的任务可以移动分组")
+	ErrArchiveGroupOrder         = errors.New("归档分组已变化，请刷新后重新排序")
+	ErrDeleteDefaultArchiveGroup = errors.New("默认分组不能删除")
+	ErrArchiveGroupNotFound      = errors.New("归档分组不存在")
+	ErrArchiveGroupDepth         = errors.New("归档分组最多支持两级")
+	ErrArchiveGroupNameExists    = errors.New("同级已有同名归档分组")
+)
+
+type ArchiveGroup struct {
+	ID       string `json:"id"`
+	ParentID string `json:"parentId,omitempty"`
+	Name     string `json:"name"`
+	Position int    `json:"position"`
+}
 
 type Approval struct {
 	ID        string    `json:"id"`
@@ -42,6 +63,7 @@ type Task struct {
 	DeploymentFailure      *DeploymentFailure `json:"deploymentFailure,omitempty"`
 	Approval               *Approval          `json:"approval,omitempty"`
 	Events                 []Event            `json:"events"`
+	ArchiveGroupID         string             `json:"archiveGroupId,omitempty"`
 	ArchivedAt             *time.Time         `json:"archivedAt,omitempty"`
 	CreatedAt              time.Time          `json:"createdAt"`
 	UpdatedAt              time.Time          `json:"updatedAt"`

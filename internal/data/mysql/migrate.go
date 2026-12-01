@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"workflow-automation/internal/domain"
 )
 
 // Migrate creates missing tables, then applies the data-preserving workflow migrations.
@@ -16,7 +18,14 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		&taskRecord{},
 		&approvalRecord{},
 		&eventRecord{},
+		&archiveGroupRecord{},
 	); err != nil {
+		return err
+	}
+
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&archiveGroupRecord{
+		ID: domain.DefaultArchiveGroupID, Name: "默认分组",
+	}).Error; err != nil {
 		return err
 	}
 

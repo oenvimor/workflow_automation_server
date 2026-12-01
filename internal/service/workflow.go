@@ -410,20 +410,30 @@ func (w *Workflow) SubscribeConversation(ctx context.Context, id string) ([]Conv
 }
 
 // SetArchived changes the workbench status without signaling Codex or interrupting its process.
-func (w *Workflow) SetArchived(ctx context.Context, id string, archived bool) error {
+func (w *Workflow) SetArchived(ctx context.Context, id string, archived bool, groupID string) error {
 	run := w.conversationStreams.developmentRun(id)
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	if _, err := w.repo.GetTask(ctx, id); err != nil {
 		return err
 	}
-	if err := w.repo.SetArchived(ctx, id, archived); err != nil {
+	if groupID == "" {
+		groupID = domain.DefaultArchiveGroupID
+	}
+	if err := w.repo.SetArchived(ctx, id, archived, groupID); err != nil {
 		return err
 	}
 	if archived {
 		run.remaining = 0
 	}
 	return nil
+}
+
+func (w *Workflow) MoveArchivedTask(ctx context.Context, id, groupID string) error {
+	if groupID == "" {
+		groupID = domain.DefaultArchiveGroupID
+	}
+	return w.repo.MoveArchivedTask(ctx, id, groupID)
 }
 
 func (w *Workflow) Send(ctx context.Context, id, message string, options codex.TurnOptions) error {
@@ -1007,6 +1017,9 @@ func (w *Workflow) callbacks(taskID string) codex.Callbacks {
 			w.conversationStreams.publish(taskID, ConversationUpdate{
 				Type: "turn_started",
 			})
+		},
+		OnFinalAnswer: func() {
+			w.conversationStreams.publish(taskID, ConversationUpdate{Type: "final_answer"})
 		},
 		OnMessageDelta: func(text string) {
 			w.conversationStreams.publish(taskID, ConversationUpdate{

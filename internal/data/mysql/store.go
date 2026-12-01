@@ -136,9 +136,14 @@ func (s *Store) updateTaskState(ctx context.Context, id, phase, status string, r
 }
 
 // SetArchived changes the task status in the workbench without affecting its Codex session.
-func (s *Store) SetArchived(ctx context.Context, id string, archived bool) error {
+func (s *Store) SetArchived(ctx context.Context, id string, archived bool, groupID string) error {
 	now := time.Now().UTC()
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if archived {
+			if err := lockArchiveGroup(tx, groupID, "UPDATE"); err != nil {
+				return err
+			}
+		}
 		var task taskRecord
 		if err := tx.Clauses(clause.Locking{
 			Strength: "UPDATE",
@@ -150,6 +155,7 @@ func (s *Store) SetArchived(ctx context.Context, id string, archived bool) error
 			"updated_at": now,
 		}
 		if archived && task.ArchivedAt == nil {
+			updates["archive_group_id"] = groupID
 			previousStatus := task.Status
 			updates["status"] = "archived"
 			updates["archived_status"] = &previousStatus
@@ -162,8 +168,25 @@ func (s *Store) SetArchived(ctx context.Context, id string, archived bool) error
 			updates["status"] = previousStatus
 			updates["archived_status"] = nil
 			updates["archived_at"] = nil
+			updates["archive_group_id"] = nil
 		}
 		return tx.Model(&taskRecord{}).Where("id = ?", id).Updates(updates).Error
+	})
+}
+
+func (s *Store) MoveArchivedTask(ctx context.Context, id, groupID string) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockArchiveGroup(tx, groupID, "UPDATE"); err != nil {
+			return err
+		}
+		var task taskRecord
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&task, "id = ?", id).Error; err != nil {
+			return err
+		}
+		if task.ArchivedAt == nil && task.Status != "archived" {
+			return domain.ErrTaskNotArchived
+		}
+		return tx.Model(&task).Update("archive_group_id", groupID).Error
 	})
 }
 
@@ -462,6 +485,13 @@ func taskRecordToDomain(record taskRecord) domain.Task {
 	if result == nil {
 		result = map[string]any{}
 	}
+	var archiveGroupID string
+	if record.ArchivedAt != nil || record.Status == "archived" {
+		archiveGroupID = domain.DefaultArchiveGroupID
+		if record.ArchiveGroupID != nil {
+			archiveGroupID = *record.ArchiveGroupID
+		}
+	}
 	return domain.Task{
 		ID:                     record.ID,
 		Title:                  record.Title,
@@ -473,6 +503,7 @@ func taskRecordToDomain(record taskRecord) domain.Task {
 		CodexThreadID:          threadID,
 		Result:                 result,
 		ArchivedAt:             record.ArchivedAt,
+		ArchiveGroupID:         archiveGroupID,
 		CreatedAt:              record.CreatedAt,
 		UpdatedAt:              record.UpdatedAt,
 	}

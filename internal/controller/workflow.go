@@ -312,15 +312,23 @@ func (c *Workflow) Approval(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]string{"status": "updated"})
 }
 func (c *Workflow) ArchiveTask(w http.ResponseWriter, r *http.Request) {
-	c.setTaskArchived(w, r, true)
+	var req struct {
+		GroupID string `json:"groupId"`
+	}
+	if r.ContentLength != 0 && !decode(w, r, &req) {
+		return
+	}
+	c.setTaskArchived(w, r, true, req.GroupID)
 }
 func (c *Workflow) RestoreTask(w http.ResponseWriter, r *http.Request) {
-	c.setTaskArchived(w, r, false)
+	c.setTaskArchived(w, r, false, "")
 }
-func (c *Workflow) setTaskArchived(w http.ResponseWriter, r *http.Request, archived bool) {
-	if err := c.service.SetArchived(r.Context(), r.PathValue("id"), archived); err != nil {
+func (c *Workflow) setTaskArchived(w http.ResponseWriter, r *http.Request, archived bool, groupID string) {
+	if err := c.service.SetArchived(r.Context(), r.PathValue("id"), archived, groupID); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeError(w, 404, "not_found", "任务不存在")
+		} else if errors.Is(err, domain.ErrArchiveGroupNotFound) {
+			writeArchiveGroupError(w, err)
 		} else {
 			writeError(w, 500, "archive_error", err.Error())
 		}

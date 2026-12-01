@@ -13,6 +13,7 @@ type taskRecord struct {
 	Status                 string         `gorm:"type:varchar(32);not null;index:idx_tasks_status"`
 	CodexThreadID          *string        `gorm:"type:varchar(255)"`
 	Result                 map[string]any `gorm:"column:result_json;type:json;not null;serializer:json"`
+	ArchiveGroupID         *string        `gorm:"type:char(36);index:idx_tasks_archive_group"`
 	ArchivedAt             *time.Time     `gorm:"type:datetime(3);index:idx_tasks_archived"`
 	ArchivedStatus         *string        `gorm:"type:varchar(32)"`
 	CreatedAt              time.Time      `gorm:"type:datetime(3);not null"`
@@ -51,3 +52,12 @@ type migrationRecord struct {
 }
 
 func (migrationRecord) TableName() string { return "workflow_schema_migrations" }
+
+type archiveGroupRecord struct {
+	ID       string `gorm:"type:char(36);primaryKey"`
+	ParentID string `gorm:"type:char(36);not null;uniqueIndex:idx_archive_group_name,priority:1"`
+	Name     string `gorm:"type:varchar(80);not null;uniqueIndex:idx_archive_group_name,priority:2"`
+	Position int    `gorm:"not null;default:0"`
+}
+
+func (archiveGroupRecord) TableName() string { return "workflow_archive_groups" }

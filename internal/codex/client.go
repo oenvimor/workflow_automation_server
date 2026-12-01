@@ -45,6 +45,7 @@ type Callbacks struct {
 	OnEvent             func(Event)
 	OnTurnStarted       func()
 	OnMessageDelta      func(string)
+	OnFinalAnswer       func()
 	OnTurnCompleted     func(TurnResult)
 }
 
@@ -880,6 +881,17 @@ func (p *process) handleNotification(msg response) {
 	}
 	if msg.Method == "turn/started" && callbacks.OnTurnStarted != nil {
 		callbacks.OnTurnStarted()
+	}
+	if msg.Method == "item/started" && callbacks.OnFinalAnswer != nil {
+		var params struct {
+			Item struct {
+				Type  string `json:"type"`
+				Phase string `json:"phase"`
+			} `json:"item"`
+		}
+		if json.Unmarshal(msg.Params, &params) == nil && params.Item.Type == "agentMessage" && params.Item.Phase == "final_answer" {
+			callbacks.OnFinalAnswer()
+		}
 	}
 	if (msg.Method == "item/agentMessage/delta" || msg.Method == "item/plan/delta") && callbacks.OnMessageDelta != nil {
 		var params struct {
