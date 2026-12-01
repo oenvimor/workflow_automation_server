@@ -221,6 +221,7 @@ func (w *Workflow) Create(ctx context.Context, path, requirement, implementation
 				}
 			} else {
 				log.Printf("task create: task_id=%s stage=send_initial_prompt complete", task.ID)
+				_ = w.repo.AppendEvent(ctx, task.ID, "codex", "Codex 已开始分析需求")
 			}
 		}
 	}
@@ -230,7 +231,7 @@ func (w *Workflow) Create(ctx context.Context, path, requirement, implementation
 		return domain.Task{}, err
 	}
 	log.Printf("task create: task_id=%s stage=complete status=%s", task.ID, createdTask.Status)
-	return createdTask, nil
+	return withExecutionState(createdTask), nil
 }
 
 func generateTaskTitle(ctx context.Context, path, requirement, approach string) (string, error) {

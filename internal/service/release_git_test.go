@@ -6,14 +6,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"workflow-automation/internal/domain"
 )
 
 func TestReleaseGitPausesForConflictAndResumesAfterMerge(t *testing.T) {
 	t.Setenv("LC_ALL", "C")
 	ctx := context.Background()
 	dir := t.TempDir()
+	t.Setenv("CODEX_BIN", filepath.Join(dir, "unavailable-codex"))
 	remote := filepath.Join(dir, "remote.git")
 	repo := filepath.Join(dir, "work")
 	run := func(cwd string, args ...string) string {
@@ -58,7 +57,7 @@ func TestReleaseGitPausesForConflictAndResumesAfterMerge(t *testing.T) {
 	result := map[string]any{}
 	update := func(string) error { return nil }
 	w := &Workflow{}
-	waiting, err := w.releaseGitRepository(ctx, repo, releaseRepo, result, "发布已审核改动", update)
+	waiting, err := w.releaseGitRepository(ctx, repo, releaseRepo, result, update)
 	if err != nil || !waiting || releaseRepo.Done {
 		t.Fatalf("expected release to wait for review, got waiting=%t, err=%v", waiting, err)
 	}
@@ -86,7 +85,7 @@ func TestReleaseGitPausesForConflictAndResumesAfterMerge(t *testing.T) {
 		t.Fatalf("expected Git's default merge subject after resolving conflicts, got %q", subject)
 	}
 	releaseRepo.Merged = run(releaseRepo.Worktree, "rev-parse", "HEAD")
-	waiting, err = w.releaseGitRepository(ctx, repo, releaseRepo, result, "发布已审核改动", update)
+	waiting, err = w.releaseGitRepository(ctx, repo, releaseRepo, result, update)
 	if err != nil || waiting || !releaseRepo.Done {
 		t.Fatalf("expected release to finish after approval, got waiting=%t, err=%v", waiting, err)
 	}
@@ -132,7 +131,8 @@ func TestTalkinReleaseStagesWholeTreeAndReturnsToFeature(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("CODEX_BIN", filepath.Join(dir, "不存在的-codex"))
+	t.Setenv("CODEX_BIN", filepath.Join(dir, "codex"))
+	write(filepath.Join(dir, "codex"), "#!/bin/sh\ncase \"$PWD\" in */workflow-commit-message-*) ;; *) exit 1 ;; esac\ngrep -q '+latest value' || exit 1\nprintf '更新跟踪文件并添加新文件\\n'")
 	run(dir, "init", "--bare", remote)
 	run(dir, "init", "-b", "dev", repo)
 	run(repo, "config", "user.name", "Release Test")
@@ -174,9 +174,8 @@ func TestTalkinReleaseStagesWholeTreeAndReturnsToFeature(t *testing.T) {
 
 	releaseRepo := &releaseRepository{Path: ".", StageAll: true}
 	var progress []string
-	result := map[string]any{"approvedPlanSummary": "更新已审核的发布流程\n方案详情", "developmentSummary": "实现上线流程"}
-	message := releaseCommitMessage(domain.Task{}, result)
-	waiting, err := (&Workflow{}).releaseGitRepository(ctx, repo, releaseRepo, result, message, func(activity string) error {
+	result := map[string]any{}
+	waiting, err := (&Workflow{}).releaseGitRepository(ctx, repo, releaseRepo, result, func(activity string) error {
 		progress = append(progress, activity)
 		return nil
 	})
@@ -192,8 +191,8 @@ func TestTalkinReleaseStagesWholeTreeAndReturnsToFeature(t *testing.T) {
 	if got := run(remote, "show", "dev:new.txt"); got != "new file" {
 		t.Fatalf("untracked file missing: %s", got)
 	}
-	if got := run(remote, "log", "-1", "--format=%s", "feature"); got != "更新已审核的发布流程" {
-		t.Fatalf("expected the stored plan summary as the commit subject, got %q", got)
+	if got := run(remote, "log", "-1", "--format=%s", "feature"); got != "更新跟踪文件并添加新文件" {
+		t.Fatalf("expected a subject generated from the staged patch, got %q", got)
 	}
 	if got := run(remote, "log", "-1", "--format=%s", "dev"); !strings.HasPrefix(got, "Merge commit ") {
 		t.Fatalf("expected Git's default merge subject, got %q", got)

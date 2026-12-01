@@ -75,7 +75,7 @@ func (s *Store) CreateTask(ctx context.Context, task domain.Task) error {
 		event := eventRecord{
 			TaskID:    task.ID,
 			Kind:      "system",
-			Message:   "任务已创建，需求分析已就绪",
+			Message:   "任务已创建，正在启动 Codex 会话",
 			CreatedAt: task.CreatedAt,
 		}
 		return tx.Create(&event).Error
