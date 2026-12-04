@@ -8,21 +8,28 @@ import (
 
 // Step describes an observable action, never private reasoning content.
 type Step struct {
-	ID        string `json:"id"`
-	Label     string `json:"label"`
-	Status    string `json:"status"`
-	Command   string `json:"command,omitempty"`
-	Arguments string `json:"arguments,omitempty"`
-	Output    string `json:"output,omitempty"`
-	Error     string `json:"error,omitempty"`
-	ExitCode  *int   `json:"exitCode,omitempty"`
+	Kind      string   `json:"kind,omitempty"`
+	ID        string   `json:"id"`
+	Label     string   `json:"label"`
+	Status    string   `json:"status"`
+	Command   string   `json:"command,omitempty"`
+	ReadPaths []string `json:"readPaths,omitempty"`
+	Arguments string   `json:"arguments,omitempty"`
+	Output    string   `json:"output,omitempty"`
+	Error     string   `json:"error,omitempty"`
+	ExitCode  *int     `json:"exitCode,omitempty"`
 }
 
 func stepFromItem(raw json.RawMessage, completed bool) (Step, bool) {
 	var item struct {
-		ID               string          `json:"id"`
-		Type             string          `json:"type"`
-		Command          string          `json:"command"`
+		ID             string `json:"id"`
+		Type           string `json:"type"`
+		Command        string `json:"command"`
+		CommandActions []struct {
+			Type string `json:"type"`
+			Path string `json:"path"`
+			Name string `json:"name"`
+		} `json:"commandActions"`
 		AggregatedOutput string          `json:"aggregatedOutput"`
 		Arguments        json.RawMessage `json:"arguments"`
 		Result           json.RawMessage `json:"result"`
@@ -42,8 +49,8 @@ func stepFromItem(raw json.RawMessage, completed bool) (Step, bool) {
 	if json.Unmarshal(raw, &item) != nil || item.ID == "" {
 		return Step{}, false
 	}
-	step := Step{ID: item.ID, Status: "running"}
-	if completed {
+	step := Step{ID: item.ID, Kind: item.Type, Status: "running"}
+	if completed || item.Status == "completed" {
 		step.Status = "completed"
 	}
 	if item.Status == "failed" || item.Status == "declined" || (item.ExitCode != nil && *item.ExitCode != 0) || (item.Success != nil && !*item.Success) {
@@ -52,6 +59,19 @@ func stepFromItem(raw json.RawMessage, completed bool) (Step, bool) {
 	switch item.Type {
 	case "commandExecution":
 		step.Command = item.Command
+		// A mixed command stays a terminal step. Only use the book icon for
+		// commands the app server identifies entirely as file reads.
+		for _, action := range item.CommandActions {
+			path := action.Path
+			if path == "" {
+				path = action.Name
+			}
+			if action.Type != "read" || path == "" {
+				step.ReadPaths = nil
+				break
+			}
+			step.ReadPaths = append(step.ReadPaths, path)
+		}
 		step.Output = limitStepOutput(item.AggregatedOutput)
 		step.ExitCode = item.ExitCode
 		preview := strings.Join(strings.Fields(item.Command), " ")

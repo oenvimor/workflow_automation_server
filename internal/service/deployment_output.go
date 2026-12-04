@@ -83,6 +83,8 @@ var (
 	commandSecret   = regexp.MustCompile(`(?i)^--?[\w-]*(?:token|password|passwd|secret|webhook|api[_-]?key|signature|authorization)$`)
 )
 
+var buildKitProgress = regexp.MustCompile(`^\s*(#\d+)\s+\d+(?:\.\d+)?[sm]?\s+(.*)$`)
+
 var deployMilestone = regexp.MustCompile(`========== \[([a-z0-9-]+)\] (BUILD|PUSH|DONE|ROLLOUT) ==========`)
 
 func recordDeploymentMilestones(step map[string]any, text string) bool {
@@ -144,12 +146,13 @@ func appendDeploymentMilestone(step map[string]any, label string) {
 }
 
 type deploymentOutput struct {
-	mu       sync.Mutex
-	pending  []byte
-	detail   io.Writer
-	step     map[string]any
-	revision uint64
-	writeErr error
+	mu             sync.Mutex
+	pending        []byte
+	detail         io.Writer
+	step           map[string]any
+	revision       uint64
+	writeErr       error
+	lastBuildLines map[string]string
 }
 
 func (o *deploymentOutput) Write(p []byte) (int, error) {
@@ -180,22 +183,67 @@ func (o *deploymentOutput) snapshot(step map[string]any, revision uint64, final 
 	return o.revision
 }
 
-func redactDeploymentText(text string) string {
+func redactDeploymentSecrets(text string) string {
 	text = terminalControl.ReplaceAllString(text, "")
 	text = logURLQuery.ReplaceAllString(text, "${1}?[已隐藏]")
 	text = logURLSecret.ReplaceAllString(text, "${1}[已隐藏]@")
 	text = logCredential.ReplaceAllString(text, "${1}[已隐藏]")
+	return text
+}
+
+func redactDeploymentText(text string) string {
+	return normalizeDeploymentLines(redactDeploymentSecrets(text))
+}
+
+func normalizeDeploymentLines(text string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
 }
 
+func (o *deploymentOutput) compactBuildProgress(text string) string {
+	var compact strings.Builder
+	for text != "" {
+		end := strings.IndexAny(text, "\r\n")
+		if end < 0 {
+			end = len(text)
+		}
+		line := text[:end]
+		next := end
+		if next < len(text) {
+			next++
+			if text[end] == '\r' && next < len(text) && text[next] == '\n' {
+				next++
+			}
+		}
+		if strings.HasPrefix(line, "$ ") || strings.HasPrefix(line, "==========") {
+			clear(o.lastBuildLines)
+		}
+		match := buildKitProgress.FindStringSubmatch(line)
+		if len(match) == 0 || o.lastBuildLines[match[1]] != match[2] {
+			compact.WriteString(text[:next])
+			if len(match) > 0 {
+				if o.lastBuildLines == nil {
+					o.lastBuildLines = make(map[string]string)
+				}
+				o.lastBuildLines[match[1]] = match[2]
+			}
+		}
+		text = text[next:]
+	}
+	return compact.String()
+}
+
 func (o *deploymentOutput) record(text string) {
-	text = redactDeploymentText(text)
+	text = o.compactBuildProgress(redactDeploymentSecrets(text))
+	if text == "" {
+		return
+	}
 	if o.detail != nil {
 		if _, err := io.WriteString(o.detail, text); err != nil {
 			o.writeErr = err
 			o.step["detailLogIncomplete"] = true
 		}
 	}
+	text = normalizeDeploymentLines(text)
 	if recordDeploymentMilestones(o.step, text) {
 		o.step["outputMilestoneAt"] = time.Now().UTC().Format(time.RFC3339Nano)
 	}

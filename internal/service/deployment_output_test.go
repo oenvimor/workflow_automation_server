@@ -86,3 +86,23 @@ func TestDeploymentLogsAreSavedBeforeCommandCompletes(t *testing.T) {
 		t.Fatalf("final notification missing from output: %q", got)
 	}
 }
+
+func TestDeploymentLogCompactsRepeatedBuildProgress(t *testing.T) {
+	var detail bytes.Buffer
+	output := &deploymentOutput{detail: &detail, step: map[string]any{}}
+	for _, chunk := range []string{
+		"#10 0.1 downloading 1MB / 10MB\n",
+		"#10 1.1 downloading 1MB / 10MB\n",
+		"#10 2.1 downloading 2MB / 10MB\r",
+		"#11 2.1 building image\n",
+		"#10 DONE 3s\n",
+	} {
+		if _, err := output.Write([]byte(chunk)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := detail.String()
+	if strings.Contains(got, "#10 1.1") || !strings.Contains(got, "2MB / 10MB\r") || !strings.Contains(got, "#10 DONE") {
+		t.Fatalf("incorrect terminal log: %q", got)
+	}
+}

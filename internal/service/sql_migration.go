@@ -32,9 +32,6 @@ func updateSQLMigration(result map[string]any, migration *sqlMigration, developm
 		delete(result, "sqlMigrationPendingAcceptance")
 	}
 	if migration == nil {
-		if developmentChanged {
-			delete(result, "sqlMigrationApplied")
-		}
 		return
 	}
 	if !migration.Required {
@@ -43,7 +40,7 @@ func updateSQLMigration(result map[string]any, migration *sqlMigration, developm
 		return
 	}
 	previous := releaseValue[sqlMigration](result["sqlMigration"])
-	if developmentChanged || !slices.Equal(previous.Files, migration.Files) {
+	if !slices.Equal(previous.Files, migration.Files) {
 		delete(result, "sqlMigrationApplied")
 	}
 	result["sqlMigration"] = migration

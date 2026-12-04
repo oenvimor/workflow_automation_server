@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,6 +51,7 @@ type GitInfo struct {
 	HasRemote    bool        `json:"hasRemote"`
 	Branches     []GitBranch `json:"branches"`
 	Files        []GitFile   `json:"files"`
+	Stashes      []string    `json:"stashes,omitempty"`
 }
 type GitDiff struct {
 	Staged    string `json:"staged"`
@@ -238,6 +240,9 @@ func (w *Workflow) GitInfo(ctx context.Context, id, selector string) (GitInfo, e
 		}
 		info.Files = append(info.Files, GitFile{Path: entry[3:], Status: entry[:2], Staged: entry[0] != ' ' && entry[0] != '?', Unstaged: entry[1] != ' '})
 	}
+	if stashes, err := git(ctx, root, "stash", "list", "--format=%gd"); err == nil {
+		info.Stashes = strings.Fields(stashes)
+	}
 	return info, nil
 }
 
@@ -335,6 +340,71 @@ func (w *Workflow) GitOperation(ctx context.Context, id, selector, operation, br
 	}
 	var args []string
 	switch operation {
+	case "discard_unstaged":
+		var tracked, untracked bool
+		for _, file := range info.Files {
+			switch file.Status {
+			case "DD", "AU", "UD", "UA", "DU", "AA", "UU":
+				return errors.New("工作区有未解决的合并冲突，请先处理冲突")
+			case "??":
+				untracked = true
+			default:
+				tracked = tracked || file.Unstaged
+			}
+		}
+		if tracked {
+			if _, err := git(ctx, root, "restore", "--worktree", "--", ":/"); err != nil {
+				return err
+			}
+		}
+		if untracked {
+			_, err = git(ctx, root, "clean", "-f", "-d", "--")
+			return err
+		}
+		return nil
+	case "stage_file", "unstage_file", "discard_file":
+		var file *GitFile
+		for _, entry := range info.Files {
+			if entry.Path == branch {
+				file = &entry
+				break
+			}
+		}
+		if file == nil {
+			return errors.New("The file has no pending changes.")
+		}
+		switch operation {
+		case "stage_file":
+			args = []string{"--literal-pathspecs", "add", "--", file.Path}
+		case "unstage_file":
+			if !file.Staged {
+				return errors.New("The file is not staged.")
+			}
+			if info.Unborn {
+				args = []string{"--literal-pathspecs", "rm", "-f", "--cached", "--", file.Path}
+			} else {
+				args = []string{"--literal-pathspecs", "restore", "--staged", "--", file.Path}
+			}
+		case "discard_file":
+			if !file.Unstaged {
+				return errors.New("The file has no working tree changes.")
+			}
+			if file.Status == "??" {
+				args = []string{"--literal-pathspecs", "clean", "-f", "--", file.Path}
+			} else {
+				args = []string{"--literal-pathspecs", "restore", "--worktree", "--", file.Path}
+			}
+		}
+	case "stash":
+		if info.Unborn || len(info.Files) == 0 {
+			return errors.New("There are no stashable changes.")
+		}
+		args = []string{"stash", "push", "--include-untracked"}
+	case "apply_stash":
+		if !slices.Contains(info.Stashes, branch) {
+			return errors.New("Select an existing stash.")
+		}
+		args = []string{"stash", "apply", "--index", branch}
 	case "checkout":
 		if info.Unborn {
 			return fmt.Errorf("当前仓库尚无提交，暂不能切换分支")

@@ -13,6 +13,7 @@ func New(workflow *controller.Workflow) http.Handler {
 	mux.HandleFunc("GET /api/stable-release", workflow.StableReleaseStatus)
 	mux.HandleFunc("POST /api/stable-release", workflow.StartStableRelease)
 	mux.HandleFunc("GET /api/status", workflow.Status)
+	mux.HandleFunc("POST /api/codex/reload", workflow.ReloadCodex)
 	mux.HandleFunc("GET /api/codex/models", workflow.Models)
 	mux.HandleFunc("GET /api/codex/usage", workflow.AccountUsage)
 	mux.HandleFunc("GET /api/codex/rate-limits", workflow.AccountRateLimits)

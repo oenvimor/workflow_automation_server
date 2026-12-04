@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 type LocalDirectory struct {
@@ -48,7 +49,7 @@ func (w *Workflow) BrowseDirectories(path string) (LocalDirectoryListing, error)
 		listing.Parent = parent
 	}
 	for _, item := range items {
-		if !item.IsDir() {
+		if !item.IsDir() || strings.HasPrefix(item.Name(), ".") {
 			continue
 		}
 		listing.Entries = append(listing.Entries, LocalDirectory{Name: item.Name(), Path: filepath.Join(current, item.Name())})

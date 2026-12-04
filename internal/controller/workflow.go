@@ -263,6 +263,14 @@ func (c *Workflow) ReleaseSessionLock(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"released": true})
 }
 
+func (c *Workflow) ReloadCodex(w http.ResponseWriter, r *http.Request) {
+	if err := codex.ReloadConfiguration(); err != nil {
+		writeError(w, http.StatusConflict, "codex_reload_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"reloaded": true})
+}
+
 func (c *Workflow) Models(w http.ResponseWriter, r *http.Request) {
 	models, err := codex.Models()
 	if err != nil {

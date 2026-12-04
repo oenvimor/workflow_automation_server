@@ -214,3 +214,84 @@ func TestGitRemoteOperationsUseOnlyTemporaryLocalRemote(t *testing.T) {
 		t.Fatalf("did not pull: %s %v", content, err)
 	}
 }
+
+func TestGitFileActionsAndStash(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	gitTestInit(t, dir, true)
+	w := New(&gitTestStore{dir: dir})
+	write := func(name, text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	operate := func(action, target string) {
+		t.Helper()
+		if err := w.GitOperation(ctx, "task", ".", action, target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("file.txt", "staged")
+	operate("stage_file", "file.txt")
+	write("file.txt", "unstaged")
+	operate("discard_file", "file.txt")
+	if content, err := os.ReadFile(filepath.Join(dir, "file.txt")); err != nil || string(content) != "staged" {
+		t.Fatalf("discard did not preserve staged content: %q, %v", content, err)
+	}
+	operate("unstage_file", "file.txt")
+	write("extra.txt", "untracked")
+	operate("stash", "")
+	info, err := w.GitInfo(ctx, "task", ".")
+	if err != nil || len(info.Files) != 0 || len(info.Stashes) != 1 {
+		t.Fatalf("unexpected stash state: %+v, %v", info, err)
+	}
+	operate("apply_stash", info.Stashes[0])
+	operate("discard_file", "extra.txt")
+	if _, err := os.Stat(filepath.Join(dir, "extra.txt")); !os.IsNotExist(err) {
+		t.Fatalf("discard did not remove the untracked file: %v", err)
+	}
+	info, err = w.GitInfo(ctx, "task", ".")
+	if err != nil || len(info.Files) != 1 || info.Files[0].Staged || !info.Files[0].Unstaged || len(info.Stashes) != 1 {
+		t.Fatalf("apply should preserve the stash and restore the unstaged edit: %+v, %v", info, err)
+	}
+}
+
+func TestGitDiscardUnstagedPreservesIndex(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	gitTestInit(t, dir, true)
+	w := New(&gitTestStore{dir: dir})
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("file.txt", "staged")
+	write("deleted.txt", "staged addition")
+	write(".gitignore", "ignored.txt\n")
+	gitTestRun(t, dir, "add", "file.txt", "deleted.txt", ".gitignore")
+	write("file.txt", "unstaged")
+	write("[new].txt", "untracked")
+	write("ignored.txt", "ignored")
+	if err := os.Remove(filepath.Join(dir, "deleted.txt")); err != nil {
+		t.Fatal(err)
+	}
+	before := gitTestRun(t, dir, "write-tree")
+	if err := w.GitOperation(ctx, "task", ".", "discard_unstaged", ""); err != nil {
+		t.Fatal(err)
+	}
+	if after := gitTestRun(t, dir, "write-tree"); before != after {
+		t.Fatalf("index tree changed from %q to %q", before, after)
+	}
+	if diff := gitTestRun(t, dir, "diff", "--name-only"); diff != "" {
+		t.Fatalf("working tree still differs from index: %s", diff)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "[new].txt")); !os.IsNotExist(err) {
+		t.Fatalf("untracked file still exists: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ignored.txt")); err != nil {
+		t.Fatalf("ignored file was removed: %v", err)
+	}
+}

@@ -41,14 +41,23 @@ func TestPrepareDevelopmentBranchUsesHistoryAndPreservesChanges(t *testing.T) {
 	run("branch", "fix/report-history")
 	write(path, "待处理的本地变更", 0644)
 	cli := filepath.Join(temp, "codex")
-	write(cli, "#!/bin/sh\ninput=$(cat)\nprintf '%s' \"$input\" | grep -q 'fix/report-history' || exit 1\nprintf '%s' \"$input\" | grep -q '修复统计错误' || exit 1\nprintf 'fix/report-count\\n'\n", 0755)
+	write(cli, "#!/bin/sh\ninput=$(cat)\nprintf '%s' \"$input\" | grep -q 'fix/report-history' || exit 1\nprintf '%s' \"$input\" | grep -q '修复统计错误' || exit 1\nprintf 'fix-report-count\\n'\n", 0755)
 	t.Setenv("CODEX_BIN", cli)
 
-	task := &domain.Task{ID: "abc12345-test", RepositoryPath: root, Description: "修复统计错误"}
+	other := filepath.Join(temp, "read-only-repo")
+	gitTestRun(t, temp, "clone", "-q", root, other)
+	task := &domain.Task{ID: "abc12345-test", RepositoryPath: temp, Description: "修复统计错误",
+		Result: map[string]any{"planRepositories": []string{"repo"}}}
 	w := New(&recoveryStore{task: task})
 	branch, err := w.prepareDevelopmentBranch(ctx, *task, "修复报表统计")
-	if err != nil || branch != "fix/report-count" || run("branch", "--show-current") != branch {
+	if err != nil || branch != "fix-report-count" || run("branch", "--show-current") != branch {
 		t.Fatalf("unexpected development branch %q: %v", branch, err)
+	}
+	if output, err := gitReleaseValue(ctx, other, "branch", "--show-current"); err != nil || output != "dev" {
+		t.Fatalf("仅供阅读的仓库切换了分支: %q, %v", output, err)
+	}
+	if output, err := gitReleaseValue(ctx, other, "branch", "--list", branch); err != nil || output != "" {
+		t.Fatalf("仅供阅读的仓库创建了分支: %q, %v", output, err)
 	}
 	if !strings.Contains(run("diff"), "+待处理的本地变更") {
 		t.Fatal("local workspace changes were lost")

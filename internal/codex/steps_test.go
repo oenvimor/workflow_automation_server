@@ -59,3 +59,20 @@ func TestExecutionStepDetails(t *testing.T) {
 		t.Fatalf("missing dynamic tool details: %+v", dynamic)
 	}
 }
+
+func TestCommandReadPaths(t *testing.T) {
+	for _, tc := range []struct {
+		actions string
+		want    string
+	}{
+		{`[{"type":"read","path":"/tmp/main.go"},{"type":"read","name":"go.mod"}]`, "/tmp/main.go,go.mod"},
+		{`[{"type":"read","path":"main.go"},{"type":"unknown"}]`, ""},
+		{`[{"type":"search","path":"main.go"}]`, ""},
+	} {
+		raw := json.RawMessage(`{"id":"read","type":"commandExecution","command":"cat main.go","commandActions":` + tc.actions + `}`)
+		step, ok := stepFromItem(raw, true)
+		if !ok || strings.Join(step.ReadPaths, ",") != tc.want || step.Command != "cat main.go" {
+			t.Fatalf("unexpected read step for %s: %+v, %v", tc.actions, step, ok)
+		}
+	}
+}

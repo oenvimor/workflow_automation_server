@@ -50,16 +50,21 @@ func (w *Workflow) talkinTestServices(ctx context.Context, task domain.Task, arg
 			services["buddy"] = true
 			continue
 		}
-		for _, file := range strings.Split(strings.TrimSuffix(files, "\x00"), "\x00") {
-			parts := strings.Split(filepath.ToSlash(file), "/")
-			var service string
-			switch {
-			case len(parts) >= 3 && parts[0] == "app":
-				service = parts[1]
-			case len(parts) >= 4 && parts[0] == "build" && parts[1] == "image":
-				service = parts[2]
-			default:
-				return nil, errors.New("Talkingo 发布包含共享路径，无法自动确定受影响的测试服务")
+		changedFiles := splitGitPaths(files)
+		directServices := make(map[string]bool)
+		for _, file := range changedFiles {
+			if service := talkingoServicePath(file); service != "" {
+				directServices[service] = true
+			}
+		}
+		for _, file := range changedFiles {
+			service := talkingoServicePath(file)
+			if service == "" {
+				owner := talkingoProtoOwner(file)
+				if !directServices[owner] {
+					return nil, fmt.Errorf("Talkingo 发布包含无法归属到本次改动服务的共享路径：%s", file)
+				}
+				service = owner
 			}
 			if !testServiceName.MatchString(service) {
 				return nil, errors.New("无法识别 Talkingo 测试服务名")
@@ -85,6 +90,30 @@ func (w *Workflow) talkinTestServices(ctx context.Context, task domain.Task, arg
 	}
 	sort.Strings(names)
 	return names, nil
+}
+
+func talkingoServicePath(file string) string {
+	parts := strings.Split(filepath.ToSlash(file), "/")
+	switch {
+	case len(parts) >= 3 && parts[0] == "app":
+		return parts[1]
+	case len(parts) >= 4 && parts[0] == "build" && parts[1] == "image":
+		return parts[2]
+	default:
+		return ""
+	}
+}
+
+func talkingoProtoOwner(file string) string {
+	parts := strings.Split(filepath.ToSlash(file), "/")
+	switch {
+	case len(parts) == 4 && parts[0] == "proto" && parts[1] == "defs" && strings.HasSuffix(parts[3], ".proto"):
+		return parts[2]
+	case len(parts) == 5 && parts[0] == "proto" && parts[1] == "gen" && parts[2] == "proto" && strings.HasSuffix(parts[4], ".pb.go"):
+		return parts[3]
+	default:
+		return ""
+	}
 }
 
 func jsonSSHCommand(host, remote string) (string, error) {

@@ -80,6 +80,8 @@ func TestTalkinTestDeploymentRunsBackfillAfterRollout(t *testing.T) {
 	runGit(root, "commit", "-m", "baseline")
 	target := runGit(root, "rev-parse", "HEAD")
 	write(filepath.Join(root, "app/user/main.go"), "package main", 0644)
+	write(filepath.Join(root, "proto/defs/user/user.proto"), "syntax = \"proto3\";", 0644)
+	write(filepath.Join(root, "proto/gen/proto/user/user.pb.go"), "package user", 0644)
 	runGit(root, "add", ".")
 	runGit(root, "commit", "-m", "change user")
 	merged := runGit(root, "rev-parse", "HEAD")
@@ -89,33 +91,14 @@ func TestTalkinTestDeploymentRunsBackfillAfterRollout(t *testing.T) {
 	}
 	task := domain.Task{ID: "task", RepositoryPath: dir, Result: result}
 	w := New(&talkinDeploymentStore{recoveryStore{task: &task, statuses: map[string]string{}}})
-	checkCLI := filepath.Join(dir, "codex-check")
-	write(checkCLI, "#!/bin/sh\ngrep -q '+package main' || exit 1\nprintf '%s\\n' \"$WORKBENCH_TEST_CHECK\"", 0755)
-	t.Setenv("CODEX_BIN", checkCLI)
-	for _, scenario := range []struct {
-		answer   string
-		decision string
-		auto     bool
-	}{
-		{`{"decision":"none","reason":"正常启动即可"}`, "none", true},
-		{`{"decision":"required","reason":"需要回填","args":["system-tag-backfill"]}`, "required", false},
-		{"invalid", "uncertain", false},
-	} {
-		t.Setenv("WORKBENCH_TEST_CHECK", scenario.answer)
-		task.Phase, task.Status = "release", "running"
-		checkResult := copyMap(result)
-		auto := w.prepareAutomaticDeployment(task, checkResult, initialReleaseSteps(), 2)
-		check := releaseValue[deploymentParameterCheck](checkResult["deploymentParameterCheck"])
-		if auto != scenario.auto || check.Decision != scenario.decision {
-			t.Fatalf("deployment decision = %+v, auto=%t for %q", check, auto, scenario.answer)
-		}
-		if auto && (checkResult["deploymentApproved"] != true || len(releaseValue[[]string](checkResult["deploymentArgs"])) != 0) {
-			t.Fatalf("automatic deployment must use no arguments: %v", checkResult)
-		}
-		if !auto && task.Status != "waiting_user" {
-			t.Fatalf("deployment did not pause for user input: %s", task.Status)
-		}
-		task.Result = result
+	automatic := copyMap(result)
+	automatic["deploymentParameterCheckPending"] = true
+	automatic["deploymentParameterCheck"] = map[string]any{"decision": "required"}
+	automatic["deploymentArgs"] = []string{"historical"}
+	prepareAutomaticDeployment(automatic)
+	if automatic["deploymentApproved"] != true || len(releaseValue[[]string](automatic["deploymentArgs"])) != 0 ||
+		automatic["deploymentParameterCheck"] != nil || automatic["deploymentParameterCheckPending"] != nil {
+		t.Fatalf("automatic deployment must use default execution without an argument check")
 	}
 	logPath := filepath.Join(dir, "ssh.log")
 	t.Setenv("TALKIN_TEST_SSH_LOG", logPath)

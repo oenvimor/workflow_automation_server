@@ -368,13 +368,19 @@ func (w *Workflow) Get(ctx context.Context, id string) (domain.Task, error) {
 }
 
 func (w *Workflow) advanceAcceptedDevelopment(ctx context.Context, task domain.Task, options codex.TurnOptions, run *developmentRun) error {
-	if task.Result["deploymentRepairPendingReview"] == true {
-		return w.beginRelease(ctx, task, deploymentRepairReleaseResult(task.Result))
+	result := copyMap(task.Result)
+	result["developmentReviewResult"] = map[string]any{
+		"developmentSummary": result["developmentSummary"],
+		"developmentReport":  result["developmentReport"],
+		"changes":            result["changes"],
 	}
-	if err := w.repo.SetPhase(ctx, task.ID, "code_review", "running"); err != nil {
+	if result["deploymentRepairPendingReview"] == true {
+		return w.beginRelease(ctx, task, deploymentRepairReleaseResult(result))
+	}
+	if err := w.repo.SetPhaseAndResult(ctx, task.ID, "code_review", "running", result); err != nil {
 		return err
 	}
-	task.Phase, task.Status = "code_review", "running"
+	task.Phase, task.Status, task.Result = "code_review", "running", result
 	return w.startCodexPhase(ctx, task, options, run)
 }
 
@@ -450,6 +456,9 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 	}
 	if task.Status == "archived" {
 		return errors.New("任务已归档，请先恢复后再发送指令")
+	}
+	if task.CodexThreadID != "" && codex.IsActive(task.CodexThreadID) {
+		return codex.SteerActive(task.CodexThreadID, message, options.ImagePaths)
 	}
 	if task.Result["sqlMigrationInProgress"] != nil {
 		return errors.New("Codex 正在执行测试库 SQL 迁移，请等待本轮结束")
@@ -614,6 +623,9 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			}
 			result := copyMap(task.Result)
 			result["approvedPlan"] = result["summary"]
+			if result["initialApprovedPlan"] == nil {
+				result["initialApprovedPlan"] = result["summary"]
+			}
 			result["approvedPlanSummary"] = approval.Reason
 			result["developmentBranch"] = branch
 			if err := w.repo.CompleteApproval(ctx, approval.ID, id, "approved", action.Comment, "development", "running", result); err != nil {
@@ -1018,8 +1030,15 @@ func (w *Workflow) callbacks(taskID string) codex.Callbacks {
 				Type: "turn_started",
 			})
 		},
+		OnReconnect: func(reconnect codex.Reconnect) {
+			reconnect.Reason = redactDeploymentText(reconnect.Reason)
+			w.conversationStreams.publish(taskID, ConversationUpdate{Type: "reconnect", Reconnect: &reconnect})
+		},
 		OnFinalAnswer: func() {
 			w.conversationStreams.publish(taskID, ConversationUpdate{Type: "final_answer"})
+		},
+		OnCommentaryDone: func() {
+			w.conversationStreams.publish(taskID, ConversationUpdate{Type: "commentary_done"})
 		},
 		OnMessageDelta: func(text string) {
 			w.conversationStreams.publish(taskID, ConversationUpdate{
@@ -1328,6 +1347,7 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			}
 		}
 		result["risks"] = event.Risks
+		result["codeReviewResult"] = map[string]any{"summary": event.Summary, "checks": event.Checks, "risks": event.Risks}
 		if err = w.repo.UpdateResult(ctx, taskID, result); err != nil {
 			w.persistenceFailure(ctx, taskID)
 			return
@@ -1404,6 +1424,10 @@ func (w *Workflow) savePlanForReview(ctx context.Context, task domain.Task, even
 	delete(result, "planOutputRetry")
 	delete(result, "pendingPlanRevision")
 	result["summary"] = plan
+	delete(result, "planRepositories")
+	if event.Repositories != nil {
+		result["planRepositories"] = event.Repositories
+	}
 	if event.APIChange != nil {
 		result["apiChange"] = *event.APIChange
 	}
@@ -1513,9 +1537,13 @@ func (w *Workflow) executeConfiguredRelease(taskID string) {
 			continue
 		}
 		id, _ := step["id"].(string)
-		if isDeploymentStep(step) && result["deploymentApproved"] != true &&
-			!w.prepareAutomaticDeployment(task, result, steps, i) {
-			return
+		if isDeploymentStep(step) {
+			if result["deploymentApproved"] != true {
+				prepareAutomaticDeployment(result)
+			}
+			if result["deploymentLogID"] == nil {
+				result["deploymentLogID"] = uuid.NewString()
+			}
 		}
 		raw := strings.TrimSpace(os.Getenv(commands[id]))
 		step["status"] = "running"
@@ -1629,6 +1657,13 @@ func (w *Workflow) appendReleaseEvent(taskID, message string) error {
 
 func isDeploymentStep(step map[string]any) bool {
 	return step["id"] == "build" || step["id"] == "deploy"
+}
+
+func prepareAutomaticDeployment(result map[string]any) {
+	delete(result, "deploymentParameterCheck")
+	delete(result, "deploymentParameterCheckPending")
+	result["deploymentArgs"] = []string{}
+	result["deploymentApproved"] = true
 }
 
 func (w *Workflow) waitForDeployment(ctx context.Context, id string, result map[string]any, steps []map[string]any, index int) error {

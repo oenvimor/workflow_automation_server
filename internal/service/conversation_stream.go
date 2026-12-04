@@ -9,17 +9,22 @@ import (
 
 // ConversationUpdate carries one assistant turn update to an open workbench session.
 type ConversationUpdate struct {
-	CreatedAt   *time.Time              `json:"createdAt,omitempty"`
-	RequestID   string                  `json:"-"`
-	Restarting  bool                    `json:"restarting"`
-	Steps       []codex.Step            `json:"steps,omitempty"`
-	Step        *codex.Step             `json:"step,omitempty"`
-	Status      string                  `json:"status,omitempty"`
-	Type        string                  `json:"type"`
-	Text        string                  `json:"text,omitempty"`
-	FinalAnswer bool                    `json:"finalAnswer,omitempty"`
-	Completed   bool                    `json:"completed,omitempty"`
-	UserInput   *codex.UserInputRequest `json:"userInput,omitempty"`
+	Activities     []codex.Activity        `json:"activities,omitempty"`
+	Reconnect      *codex.Reconnect        `json:"reconnect,omitempty"`
+	StartedAt      *time.Time              `json:"startedAt,omitempty"`
+	FinalText      *string                 `json:"finalText,omitempty"`
+	CreatedAt      *time.Time              `json:"createdAt,omitempty"`
+	RequestID      string                  `json:"-"`
+	Restarting     bool                    `json:"restarting"`
+	Steps          []codex.Step            `json:"steps,omitempty"`
+	Step           *codex.Step             `json:"step,omitempty"`
+	Status         string                  `json:"status,omitempty"`
+	Type           string                  `json:"type"`
+	Text           string                  `json:"text,omitempty"`
+	FinalAnswer    bool                    `json:"finalAnswer,omitempty"`
+	CommentaryDone bool                    `json:"commentaryDone,omitempty"`
+	Completed      bool                    `json:"completed,omitempty"`
+	UserInput      *codex.UserInputRequest `json:"userInput,omitempty"`
 }
 
 type conversationHub struct {
@@ -29,15 +34,21 @@ type conversationHub struct {
 
 type conversationState struct {
 	messageTime          *time.Time
+	startedAt            *time.Time
+	finalText            strings.Builder
 	development          developmentRun
 	restarting           bool
 	steps                []codex.Step
+	activities           []codex.Activity
+	reconnect            *codex.Reconnect
 	active               bool
 	finalAnswer          bool
+	commentaryDone       bool
 	planTurnPending      bool
 	planContinuationSent bool
 	currentText          strings.Builder
 	lastComplete         string
+	lastCompleteFinal    string
 	pendingUserInputs    []*codex.UserInputRequest
 	subscribers          map[chan ConversationUpdate]struct{}
 }
@@ -58,7 +69,7 @@ func (h *conversationHub) publish(taskID string, update ConversationUpdate) {
 		now := time.Now().UTC()
 		update.CreatedAt = &now
 		state.messageTime = update.CreatedAt
-	case "step", "delta", "final_answer":
+	case "step", "delta", "final_answer", "commentary_done", "reconnect":
 		if state.messageTime == nil {
 			now := time.Now().UTC()
 			state.messageTime = &now
@@ -97,20 +108,44 @@ func (h *conversationHub) publish(taskID string, update ConversationUpdate) {
 		state.active = false
 		state.restarting = false
 		state.lastComplete = state.currentText.String()
+		state.lastCompleteFinal = state.finalText.String()
 		state.pendingUserInputs = nil
 	case "restarting":
 		state.restarting = update.Restarting
 	case "turn_started":
+		state.startedAt = update.CreatedAt
+		state.finalText.Reset()
 		state.steps = nil
+		state.activities = nil
+		state.reconnect = nil
 		state.finalAnswer = false
+		state.commentaryDone = false
 		state.active = true
 		state.currentText.Reset()
+	case "reconnect":
+		state.reconnect = update.Reconnect
 	case "final_answer":
+		state.reconnect = nil
 		state.finalAnswer = true
+	case "commentary_done":
+		state.commentaryDone = true
 	case "delta":
 		if !state.active {
 			state.active = true
 			state.currentText.Reset()
+		}
+		state.reconnect = nil
+		if !state.finalAnswer && update.Text != "" {
+			size := len(state.activities)
+			if size > 0 && state.activities[size-1].StepID == "" && !state.commentaryDone {
+				state.activities[size-1].Text += update.Text
+			} else {
+				state.activities = append(state.activities, codex.Activity{Text: update.Text})
+			}
+			state.commentaryDone = false
+		}
+		if state.finalAnswer {
+			state.finalText.WriteString(update.Text)
 		}
 		state.currentText.WriteString(update.Text)
 		if state.currentText.Len() > 2<<20 {
@@ -130,14 +165,18 @@ func (h *conversationHub) publish(taskID string, update ConversationUpdate) {
 			}
 			if !found {
 				state.steps = append(state.steps, *update.Step)
+				state.activities = append(state.activities, codex.Activity{StepID: update.Step.ID})
 			}
 		}
 	case "turn_completed":
 		state.active = false
+		state.reconnect = nil
 		state.pendingUserInputs = nil
 		state.lastComplete = update.Text
+		state.lastCompleteFinal = update.Text
 		if state.lastComplete == "" {
 			state.lastComplete = state.currentText.String()
+			state.lastCompleteFinal = state.finalText.String()
 		}
 	}
 
@@ -194,19 +233,31 @@ func (h *conversationHub) subscribe(taskID string) ([]ConversationUpdate, <-chan
 	var replay []ConversationUpdate
 	if state.active {
 		replay = append(replay, ConversationUpdate{
-			Type:        "turn_snapshot",
-			CreatedAt:   state.messageTime,
-			Restarting:  state.restarting,
-			FinalAnswer: state.finalAnswer,
-			Text:        state.currentText.String(),
-			Steps:       append([]codex.Step(nil), state.steps...),
+			Type:           "turn_snapshot",
+			CreatedAt:      state.messageTime,
+			StartedAt:      state.startedAt,
+			Restarting:     state.restarting,
+			FinalAnswer:    state.finalAnswer,
+			CommentaryDone: state.commentaryDone,
+			Activities:     append([]codex.Activity(nil), state.activities...),
+			Reconnect:      state.reconnect,
+			Text:           state.currentText.String(),
+			Steps:          append([]codex.Step(nil), state.steps...),
 		})
+		if state.finalAnswer {
+			finalText := state.finalText.String()
+			replay[0].FinalText = &finalText
+		}
 	} else {
+		finalText := state.lastCompleteFinal
 		replay = append(replay, ConversationUpdate{
 			Type:       "turn_snapshot",
 			CreatedAt:  state.messageTime,
+			StartedAt:  state.startedAt,
+			Activities: append([]codex.Activity(nil), state.activities...),
 			Restarting: state.restarting,
 			Text:       state.lastComplete,
+			FinalText:  &finalText,
 			Completed:  true,
 			Steps:      append([]codex.Step(nil), state.steps...),
 		})

@@ -34,7 +34,13 @@ type RateLimitSnapshot struct {
 
 // RateLimitResetCreditsSummary reports how many manual rate-limit resets remain.
 type RateLimitResetCreditsSummary struct {
-	AvailableCount int64 `json:"availableCount"`
+	AvailableCount int64                  `json:"availableCount"`
+	Credits        []RateLimitResetCredit `json:"credits"`
+}
+
+type RateLimitResetCredit struct {
+	ExpiresAt *int64 `json:"expiresAt"`
+	Status    string `json:"status"`
 }
 
 // AccountRateLimits is the account quota/rate-limit response from the app-server.

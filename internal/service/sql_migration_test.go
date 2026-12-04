@@ -104,3 +104,32 @@ func TestAcceptDevelopmentWaitsForSharedSQLMigration(t *testing.T) {
 		t.Fatal("不应允许其他上级目录")
 	}
 }
+
+func TestSQLMigrationKeepsAppliedVersionAcrossDevelopmentRevisions(t *testing.T) {
+	repo := t.TempDir()
+	path := filepath.Join(repo, "existing.sql")
+	if err := os.WriteFile(path, []byte("-- original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	migration := &sqlMigration{Required: true, Files: []string{"existing.sql"}}
+	digest, err := sqlMigrationDigest(repo, *migration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := map[string]any{"sqlMigration": migration, "sqlMigrationApplied": digest}
+	updateSQLMigration(result, nil, true)
+	updateSQLMigration(result, migration, true)
+	if err := verifySQLMigration(repo, result); err != nil {
+		t.Fatalf("unchanged verified migration was invalidated: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("-- changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifySQLMigration(repo, result); err == nil {
+		t.Fatal("changed SQL must still require confirmation")
+	}
+	updateSQLMigration(result, &sqlMigration{Required: false}, true)
+	if err := verifySQLMigration(repo, result); err != nil {
+		t.Fatal(err)
+	}
+}

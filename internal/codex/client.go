@@ -45,7 +45,9 @@ type Callbacks struct {
 	OnEvent             func(Event)
 	OnTurnStarted       func()
 	OnMessageDelta      func(string)
+	OnCommentaryDone    func()
 	OnFinalAnswer       func()
+	OnReconnect         func(Reconnect)
 	OnTurnCompleted     func(TurnResult)
 }
 
@@ -71,6 +73,18 @@ type UserInputRequest struct {
 	Questions []UserInputQuestion `json:"questions"`
 }
 
+type Reconnect struct {
+	Attempt int    `json:"attempt"`
+	Reason  string `json:"reason"`
+}
+
+type Activity struct {
+	Text   string `json:"text,omitempty"`
+	StepID string `json:"stepId,omitempty"`
+}
+
+var configurationMu sync.RWMutex
+
 type TurnOptions struct {
 	ImagePaths      []string `json:"-"`
 	Mode            string   `json:"mode,omitempty"`
@@ -79,12 +93,15 @@ type TurnOptions struct {
 	ServiceTier     string   `json:"serviceTier,omitempty"`
 }
 type Message struct {
-	CreatedAt *time.Time `json:"createdAt,omitempty"`
-	TurnID    string     `json:"turnId,omitempty"`
-	Role      string     `json:"role"`
-	Text      string     `json:"text"`
-	Steps     []Step     `json:"steps,omitempty"`
-	Images    []string   `json:"images,omitempty"`
+	Activities     []Activity `json:"activities,omitempty"`
+	FinalText      *string    `json:"finalText,omitempty"`
+	ElapsedSeconds *int64     `json:"elapsedSeconds,omitempty"`
+	CreatedAt      *time.Time `json:"createdAt,omitempty"`
+	TurnID         string     `json:"turnId,omitempty"`
+	Role           string     `json:"role"`
+	Text           string     `json:"text"`
+	Steps          []Step     `json:"steps,omitempty"`
+	Images         []string   `json:"images,omitempty"`
 }
 
 func sortModelsByVersion(models []map[string]any) {
@@ -114,6 +131,7 @@ type process struct {
 	turnOptions         TurnOptions
 	activeTurnID        string
 	activePhase         string
+	reconnectAttempt    int
 	streamItemID        string
 	lastCompletedTurnID string
 	closing             bool
@@ -136,6 +154,8 @@ var modelCache struct {
 
 // Start creates a local app-server thread. The caller persists its ID before sending a turn.
 func Start(cwd string, callbacks Callbacks) (string, error) {
+	configurationMu.RLock()
+	defer configurationMu.RUnlock()
 	log.Printf("codex start: stage=create_process cwd=%q", cwd)
 	p, err := newProcess()
 	if err != nil {
@@ -220,6 +240,53 @@ func LoadModels() error {
 }
 
 // Models returns the in-memory model list populated at startup.
+func ReloadConfiguration() error {
+	configurationMu.Lock()
+	defer configurationMu.Unlock()
+	registry.Lock()
+	for _, running := range registry.threads {
+		if running.currentTurnID() != "" {
+			registry.Unlock()
+			return errors.New("Codex has an active turn. Wait for it to finish before reloading configuration.")
+		}
+	}
+	registry.Unlock()
+	if err := refreshModels(); err != nil {
+		return err
+	}
+	CloseAll()
+	return nil
+}
+
+func refreshModels() error {
+	models, err := fetchModels()
+	if err != nil {
+		return err
+	}
+	modelCache.Lock()
+	modelCache.models, modelCache.err = models, nil
+	modelCache.Unlock()
+	return nil
+}
+
+func SteerActive(threadID, message string, images []string) error {
+	configurationMu.RLock()
+	defer configurationMu.RUnlock()
+	registry.Lock()
+	p := registry.threads[threadID]
+	registry.Unlock()
+	if p == nil {
+		return errors.New("The Codex turn has finished. Send the message again to start a new turn.")
+	}
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	turnID := p.currentTurnID()
+	if turnID == "" {
+		return errors.New("The Codex turn has finished. Send the message again to start a new turn.")
+	}
+	return p.steer(threadID, turnID, message, images)
+}
+
 func Models() ([]map[string]any, error) {
 	modelCache.RLock()
 	defer modelCache.RUnlock()
@@ -312,6 +379,8 @@ func Send(threadID, prompt string, callbacks Callbacks) error {
 }
 
 func SendWithOptions(threadID, prompt string, callbacks Callbacks, options TurnOptions) error {
+	configurationMu.RLock()
+	defer configurationMu.RUnlock()
 	registry.Lock()
 	p := registry.threads[threadID]
 	registry.Unlock()
@@ -514,20 +583,43 @@ func appendTurnMessages(messages []Message, turnID, status string, items []json.
 	var steps []Step
 	var visibleParts []string
 	var replyAt *time.Time
+	var activities []Activity
+	var finalParts []string
+	var unphasedParts []string
+	var hasCommentary bool
 	flushReply := func() {
 		if len(visibleParts) > 0 || len(steps) > 0 {
-			messages = append(messages, Message{TurnID: turnID, Role: "codex", Text: strings.Join(visibleParts, "\n\n"), Steps: steps, CreatedAt: replyAt})
+			reply := Message{TurnID: turnID, Role: "codex", Text: strings.Join(visibleParts, "\n\n"), Steps: steps, Activities: activities, CreatedAt: replyAt}
+			if len(finalParts) > 0 || hasCommentary {
+				parts := finalParts
+				if len(parts) == 0 {
+					parts = unphasedParts
+				}
+				finalText := strings.Join(parts, "\n\n")
+				reply.FinalText = &finalText
+			}
+			if startedAt > 0 && completedAt >= startedAt {
+				elapsed := completedAt - startedAt
+				reply.ElapsedSeconds = &elapsed
+			}
+			messages = append(messages, reply)
 		}
 		steps = nil
+		activities = nil
+		finalParts = nil
+		unphasedParts = nil
+		hasCommentary = false
 		visibleParts = nil
 		replyAt = nil
 	}
 	for _, rawItem := range items {
 		if step, ok := stepFromItem(rawItem, status != "inProgress"); ok {
 			steps = append(steps, step)
+			activities = append(activities, Activity{StepID: step.ID})
 			continue
 		}
 		var item struct {
+			Phase         string `json:"phase"`
 			Type          string `json:"type"`
 			Text          string `json:"text"`
 			StartedAtMs   int64  `json:"startedAtMs"`
@@ -560,6 +652,15 @@ func appendTurnMessages(messages []Message, turnID, status string, items []json.
 		case "agentMessage", "plan":
 			if item.Text != "" {
 				visibleParts = append(visibleParts, item.Text)
+				switch item.Phase {
+				case "final_answer":
+					finalParts = append(finalParts, item.Text)
+				case "commentary":
+					activities = append(activities, Activity{Text: item.Text})
+					hasCommentary = true
+				default:
+					unphasedParts = append(unphasedParts, item.Text)
+				}
 				stamp := item.CompletedAtMs
 				if stamp == 0 {
 					stamp = item.StartedAtMs
@@ -861,6 +962,7 @@ func (p *process) handleNotification(msg response) {
 	if startedTurnID != "" {
 		p.activeTurnID = startedTurnID
 		p.streamItemID = ""
+		p.reconnectAttempt = 0
 	}
 	if completedTurnID != "" && p.activeTurnID == completedTurnID {
 		p.activeTurnID = ""
@@ -879,18 +981,43 @@ func (p *process) handleNotification(msg response) {
 			Summary: summary,
 		})
 	}
+	if msg.Method == "error" && callbacks.OnReconnect != nil {
+		var event struct {
+			WillRetry bool `json:"willRetry"`
+			Error     struct {
+				Message           string  `json:"message"`
+				AdditionalDetails *string `json:"additionalDetails"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(msg.Params, &event) == nil && event.WillRetry {
+			p.mu.Lock()
+			p.reconnectAttempt++
+			attempt := p.reconnectAttempt
+			p.mu.Unlock()
+			reason := event.Error.Message
+			if event.Error.AdditionalDetails != nil && *event.Error.AdditionalDetails != "" {
+				reason += "\n" + *event.Error.AdditionalDetails
+			}
+			callbacks.OnReconnect(Reconnect{Attempt: attempt, Reason: limitStepOutput(reason)})
+		}
+	}
 	if msg.Method == "turn/started" && callbacks.OnTurnStarted != nil {
 		callbacks.OnTurnStarted()
 	}
-	if msg.Method == "item/started" && callbacks.OnFinalAnswer != nil {
+	if msg.Method == "item/started" || msg.Method == "item/completed" {
 		var params struct {
 			Item struct {
 				Type  string `json:"type"`
 				Phase string `json:"phase"`
 			} `json:"item"`
 		}
-		if json.Unmarshal(msg.Params, &params) == nil && params.Item.Type == "agentMessage" && params.Item.Phase == "final_answer" {
-			callbacks.OnFinalAnswer()
+		if json.Unmarshal(msg.Params, &params) == nil && params.Item.Type == "agentMessage" {
+			switch {
+			case msg.Method == "item/started" && params.Item.Phase == "final_answer" && callbacks.OnFinalAnswer != nil:
+				callbacks.OnFinalAnswer()
+			case msg.Method == "item/completed" && params.Item.Phase == "commentary" && callbacks.OnCommentaryDone != nil:
+				callbacks.OnCommentaryDone()
+			}
 		}
 	}
 	if (msg.Method == "item/agentMessage/delta" || msg.Method == "item/plan/delta") && callbacks.OnMessageDelta != nil {
@@ -933,8 +1060,9 @@ func (p *process) handleNotification(msg response) {
 				Message string `json:"message"`
 			} `json:"error"`
 			Items []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
+				Phase string `json:"phase"`
+				Type  string `json:"type"`
+				Text  string `json:"text"`
 			} `json:"items"`
 		} `json:"turn"`
 	}
@@ -942,16 +1070,23 @@ func (p *process) handleNotification(msg response) {
 		return
 	}
 	var text, finalSummary string
+	var finalParts []string
 	for _, item := range params.Turn.Items {
 		if item.Type == "agentMessage" || item.Type == "plan" {
 			if text != "" {
 				text += "\n"
 			}
 			text += item.Text
-			if item.Type == "agentMessage" {
+			if item.Type == "agentMessage" && item.Phase != "commentary" {
 				finalSummary = item.Text
+				if item.Phase == "final_answer" {
+					finalParts = append(finalParts, item.Text)
+				}
 			}
 		}
+	}
+	if len(finalParts) != 0 {
+		finalSummary = strings.Join(finalParts, "\n\n")
 	}
 	result := TurnResult{
 		Phase:   phase,

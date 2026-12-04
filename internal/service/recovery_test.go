@@ -213,14 +213,16 @@ func TestTerminatedApifoxReleaseCanBeRetried(t *testing.T) {
 	}
 }
 
-func TestReleaseWaitsForDeploymentChoice(t *testing.T) {
+func TestLegacyDeploymentChoiceValidatesManualArguments(t *testing.T) {
 	t.Setenv("WORKFLOW_RELEASE_DEPLOY_CMD", "")
 	steps := initialReleaseSteps()
 	steps[0]["status"], steps[1]["status"] = "success", "success"
 	task := &domain.Task{ID: "task", Phase: "release", Status: "running", Result: map[string]any{"releaseSteps": steps}}
 	store := &recoveryStore{statuses: map[string]string{}, task: task}
 	workflow := New(store)
-	workflow.executeConfiguredRelease(task.ID)
+	if err := workflow.waitForDeployment(context.Background(), task.ID, task.Result, steps, 2); err != nil {
+		t.Fatal(err)
+	}
 	deploy := releaseStepsFrom(task.Result["releaseSteps"])[2]
 	if task.Status != "waiting_user" || deploy["status"] != "waiting_input" || deploy["error"] != "" {
 		t.Fatalf("unexpected deployment gate: %s, %+v", task.Status, deploy)
