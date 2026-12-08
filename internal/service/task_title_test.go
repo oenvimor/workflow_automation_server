@@ -26,3 +26,13 @@ func TestGenerateTaskTitleSummarizesCompleteRequest(t *testing.T) {
 		t.Fatalf("Codex did not receive the full input: %q, %v", prompt, err)
 	}
 }
+
+func TestFallbackTaskTitleUsesRequirement(t *testing.T) {
+	requirement := "| 需求 |\n| --- |\n| 修复审批后仍显示思考中 |"
+	if title := fallbackTaskTitle(requirement); title != "修复审批后仍显示思考中" {
+		t.Fatalf("unexpected fallback title %q", title)
+	}
+	if title := fallbackTaskTitle(strings.Repeat("修", 40)); len([]rune(title)) != 30 || !strings.HasSuffix(title, "…") {
+		t.Fatalf("fallback title should be limited to 30 characters: %q", title)
+	}
+}

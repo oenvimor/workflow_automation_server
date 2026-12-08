@@ -164,7 +164,7 @@ func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementa
 		return domain.Task{}, errors.New("仓库路径不可访问或不是目录")
 	}
 	log.Printf("task create: stage=validate complete repository_path=%q", path)
-	title := "新开发任务"
+	title := fallbackTaskTitle(requirement)
 	if generated, titleErr := generateTaskTitle(ctx, path, requirement, implementationApproach); titleErr == nil {
 		title = generated
 	} else {
@@ -252,6 +252,24 @@ func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementa
 	return withExecutionState(createdTask), nil
 }
 
+func fallbackTaskTitle(requirement string) string {
+	title := strings.Join(strings.Fields(requirement), " ")
+	for _, line := range strings.Split(requirement, "\n") {
+		line = strings.Trim(strings.Join(strings.Fields(line), " "), " |#*->")
+		heading := strings.TrimRight(line, " ：:")
+		if strings.Trim(line, "-:| ") == "" || heading == "需求" || heading == "背景" {
+			continue
+		}
+		title = line
+		break
+	}
+	runes := []rune(title)
+	if len(runes) > 30 {
+		return string(runes[:29]) + "…"
+	}
+	return title
+}
+
 func generateTaskTitle(ctx context.Context, path, requirement, approach string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -261,7 +279,7 @@ func generateTaskTitle(ctx context.Context, path, requirement, approach string) 
 		return "", err
 	}
 	title := strings.TrimSpace(output)
-	if title == "" || strings.ContainsAny(title, "\r\n\x00") || len([]rune(title)) > 80 {
+	if title == "" || title == "新开发任务" || strings.ContainsAny(title, "\r\n\x00") || len([]rune(title)) > 80 {
 		return "", errors.New("Codex 返回的任务标题无效")
 	}
 	return title, nil
@@ -632,8 +650,14 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 				return err
 			}
 			_ = w.repo.AppendEvent(ctx, id, "system", "已切换到开发分支："+branch)
+			w.conversationStreams.publish(id, ConversationUpdate{Type: "task_updated"})
 			task.Phase, task.Status, task.Result = "development", "running", result
-			return w.startCodexPhase(ctx, task, options, run)
+			if err := w.startCodexPhase(ctx, task, options, run); err != nil {
+				_ = w.repo.AppendEvent(context.WithoutCancel(ctx), id, "error", "Codex 未能启动开发："+err.Error())
+				w.conversationStreams.publish(id, ConversationUpdate{Type: "task_updated"})
+				return err
+			}
+			return nil
 		case "request_changes":
 			run := w.conversationStreams.developmentRun(id)
 			run.mu.Lock()
@@ -646,6 +670,7 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			if err = w.repo.CompleteApproval(ctx, approval.ID, id, "changes_requested", action.Comment, "plan", "running", result); err != nil {
 				return err
 			}
+			w.conversationStreams.publish(id, ConversationUpdate{Type: "task_updated"})
 			w.conversationStreams.markPlanTurn(id)
 			prompt := workflowPrompt("plan", "请根据以下审核意见调整方案：\n"+action.Comment+"\n\n调整完成后请输出完整新版方案，并在末尾发出 plan_ready 事件以重新提交审核。")
 			if err = codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options); err != nil {

@@ -20,11 +20,13 @@ func main() {
 }
 
 func run() error {
+	// 加载配置
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
 
+	// 初始化 MySQL
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	db, err := mysql.Open(ctx, cfg.MySQLDSN)
 	cancel()
@@ -36,6 +38,8 @@ func run() error {
 			log.Printf("close MySQL connection pool: %v", err)
 		}
 	}()
+
+	// 初始化 Codex
 	defer codex.CloseAll()
 	if err := codex.LoadModels(); err != nil {
 		log.Printf("load Codex models at startup failed: %v", err)
@@ -44,6 +48,7 @@ func run() error {
 		log.Printf("loaded Codex models at startup: count=%d", len(models))
 	}
 
+	// 初始化 HTTP 服务器
 	handler, err := bootstrap.NewHandler(db)
 	if err != nil {
 		return err
