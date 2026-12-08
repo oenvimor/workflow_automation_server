@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"gorm.io/gorm"
 
@@ -37,12 +38,13 @@ func (c *Workflow) CreateArchiveGroup(w http.ResponseWriter, r *http.Request) {
 
 func (c *Workflow) RenameArchiveGroup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name string `json:"name"`
+		GroupID string `json:"groupId"`
+		Name    string `json:"name"`
 	}
-	if !decode(w, r, &req) {
+	if !decode(w, r, &req) || !validateArchiveGroupID(w, req.GroupID) {
 		return
 	}
-	if err := c.service.RenameArchiveGroup(r.Context(), r.PathValue("id"), req.Name); err != nil {
+	if err := c.service.RenameArchiveGroup(r.Context(), req.GroupID, req.Name); err != nil {
 		writeArchiveGroupError(w, err)
 		return
 	}
@@ -50,7 +52,13 @@ func (c *Workflow) RenameArchiveGroup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Workflow) DeleteArchiveGroup(w http.ResponseWriter, r *http.Request) {
-	if err := c.service.DeleteArchiveGroup(r.Context(), r.PathValue("id")); err != nil {
+	var req struct {
+		GroupID string `json:"groupId"`
+	}
+	if !decode(w, r, &req) || !validateArchiveGroupID(w, req.GroupID) {
+		return
+	}
+	if err := c.service.DeleteArchiveGroup(r.Context(), req.GroupID); err != nil {
 		writeArchiveGroupError(w, err)
 		return
 	}
@@ -74,12 +82,13 @@ func (c *Workflow) ReorderArchiveGroups(w http.ResponseWriter, r *http.Request) 
 
 func (c *Workflow) MoveArchivedTask(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		taskRequest
 		GroupID string `json:"groupId"`
 	}
-	if !decode(w, r, &req) {
+	if !decode(w, r, &req) || !validateTaskID(w, req.TaskID) {
 		return
 	}
-	err := c.service.MoveArchivedTask(r.Context(), r.PathValue("id"), req.GroupID)
+	err := c.service.MoveArchivedTask(r.Context(), req.TaskID, req.GroupID)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "任务不存在")
 		return
@@ -102,4 +111,12 @@ func writeArchiveGroupError(w http.ResponseWriter, err error) {
 		status = http.StatusConflict
 	}
 	writeError(w, status, "archive_group_error", err.Error())
+}
+
+func validateArchiveGroupID(w http.ResponseWriter, groupID string) bool {
+	if strings.TrimSpace(groupID) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_archive_group_id", "请提供归档分组 ID")
+		return false
+	}
+	return true
 }

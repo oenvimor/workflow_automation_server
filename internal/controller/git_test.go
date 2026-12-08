@@ -3,6 +3,7 @@ package controller_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -23,8 +24,11 @@ type gitAPIStore struct {
 	root string
 }
 
-func (s *gitAPIStore) GetTask(context.Context, string) (domain.Task, error) {
-	return domain.Task{ID: "test", RepositoryPath: s.root, Status: "paused"}, nil
+func (s *gitAPIStore) GetTask(_ context.Context, id string) (domain.Task, error) {
+	if id != "test" {
+		return domain.Task{}, fmt.Errorf("unexpected task ID %q", id)
+	}
+	return domain.Task{ID: id, RepositoryPath: s.root, Status: "paused"}, nil
 }
 
 func TestGitAPIMultipleRepositoriesAndDiff(t *testing.T) {
@@ -59,27 +63,33 @@ func TestGitAPIMultipleRepositoriesAndDiff(t *testing.T) {
 		}
 		return envelope.Data
 	}
+	get("/api/tasks/git/repositories", http.StatusBadRequest)
 	var repositories service.GitRepositories
-	if err := json.Unmarshal(get("/api/tasks/test/git/repositories", 200), &repositories); err != nil {
+	if err := json.Unmarshal(get("/api/tasks/git/repositories?taskId=test", 200), &repositories); err != nil {
 		t.Fatal(err)
 	}
 	if len(repositories.List) != 2 {
 		t.Fatalf("missing nested repos: %+v", repositories)
 	}
 	var info service.GitInfo
-	json.Unmarshal(get("/api/tasks/test/git?repository=backend", 200), &info)
+	json.Unmarshal(get("/api/tasks/git?taskId=test&repository=backend", 200), &info)
 	if !info.Unborn || len(info.Files) != 1 {
 		t.Fatalf("bad repository state: %+v", info)
 	}
 	var diff service.GitDiff
-	json.Unmarshal(get("/api/tasks/test/git/diff?repository=backend&path="+url.QueryEscape(filename), 200), &diff)
+	json.Unmarshal(get("/api/tasks/git/diff?taskId=test&repository=backend&path="+url.QueryEscape(filename), 200), &diff)
 	if diff.Content != "hello\n" {
 		t.Fatalf("bad diff response: %+v", diff)
 	}
-	get("/api/tasks/test/git?repository=../", 409)
-	get("/api/tasks/test/git/diff?repository=backend&path=.git/config", 409)
+	get("/api/tasks/git?taskId=test&repository=../", 409)
+	get("/api/tasks/git/diff?taskId=test&repository=backend&path=.git/config", 409)
+	missing := httptest.NewRecorder()
+	handler.ServeHTTP(missing, httptest.NewRequest(http.MethodPost, "/api/tasks/git?taskId=test", strings.NewReader(`{"repository":"backend","operation":"create","branch":"feature/test"}`)))
+	if missing.Code != http.StatusBadRequest {
+		t.Fatalf("POST must read the task ID from the body: %d %s", missing.Code, missing.Body.String())
+	}
 	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/tasks/test/git", strings.NewReader(`{"repository":"backend","operation":"create","branch":"feature/test"}`)))
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/tasks/git", strings.NewReader(`{"taskId":"test","repository":"backend","operation":"create","branch":"feature/test"}`)))
 	if response.Code != 409 || !strings.Contains(response.Body.String(), "首次提交") {
 		t.Fatalf("operation errors lost: %d %s", response.Code, response.Body.String())
 	}

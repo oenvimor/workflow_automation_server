@@ -132,7 +132,7 @@ WORKFLOW_EVENT: <json>
 
 `plan` 与 `dev_review` 为对话式阶段：普通消息不推进阶段，只有结构化事件（或门禁动作）才推进。
 
-Plan 阶段收到 app-server 的 `item/tool/requestUserInput` 时，工作台将问题与选项通过会话 SSE 转发到前端；前端提交的答案通过 `POST /api/tasks/{id}/user-input` 回传为原 JSON-RPC 请求响应，Codex 随后继续当前 Plan 回合。
+Plan 阶段收到 app-server 的 `item/tool/requestUserInput` 时，工作台将问题与选项通过会话 SSE 转发到前端；前端提交的答案通过 `POST /api/tasks/user-input`（JSON body 包含 `taskId`、`requestId`、`answers`）回传为原 JSON-RPC 请求响应，Codex 随后继续当前 Plan 回合。
 
 ## 6. 无结构化信号时的处理（按阶段）
 

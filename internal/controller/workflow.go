@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,7 +23,11 @@ type Workflow struct {
 }
 
 func (c *Workflow) DeploymentLog(w http.ResponseWriter, r *http.Request) {
-	logFile, err := c.service.OpenDeploymentLog(r.Context(), r.PathValue("id"), r.PathValue("log"))
+	taskID := taskIDFromQuery(w, r)
+	if taskID == "" {
+		return
+	}
+	logFile, err := c.service.OpenDeploymentLog(r.Context(), taskID, r.URL.Query().Get("log"))
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, gorm.ErrRecordNotFound) {
 		http.NotFound(w, r)
 		return
@@ -105,7 +110,11 @@ func (c *Workflow) CreateTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, t)
 }
 func (c *Workflow) GetTask(w http.ResponseWriter, r *http.Request) {
-	t, err := c.service.Get(r.Context(), r.PathValue("id"))
+	taskID := taskIDFromQuery(w, r)
+	if taskID == "" {
+		return
+	}
+	t, err := c.service.Get(r.Context(), taskID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeError(w, 404, "not_found", "任务不存在")
@@ -117,7 +126,10 @@ func (c *Workflow) GetTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, t)
 }
 func (c *Workflow) Conversation(w http.ResponseWriter, r *http.Request) {
-	taskID := r.PathValue("id")
+	taskID := taskIDFromQuery(w, r)
+	if taskID == "" {
+		return
+	}
 	messages, err := c.service.Conversation(r.Context(), taskID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -142,7 +154,11 @@ func (c *Workflow) Conversation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, messages)
 }
 func (c *Workflow) ConversationEvents(w http.ResponseWriter, r *http.Request) {
-	replay, updates, cancel, err := c.service.SubscribeConversation(r.Context(), r.PathValue("id"))
+	taskID := taskIDFromQuery(w, r)
+	if taskID == "" {
+		return
+	}
+	replay, updates, cancel, err := c.service.SubscribeConversation(r.Context(), taskID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeError(w, 404, "not_found", "任务不存在")
@@ -202,12 +218,13 @@ func (c *Workflow) ConversationEvents(w http.ResponseWriter, r *http.Request) {
 }
 func (c *Workflow) SendMessage(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		taskRequest
 		Message   string            `json:"message"`
 		Images    []string          `json:"images"`
 		Documents []messageDocument `json:"documents"`
 		codex.TurnOptions
 	}
-	if !decodeLimited(w, r, &req, messageBodyLimit) || !validateTurnOptions(w, req.TurnOptions) {
+	if !decodeLimited(w, r, &req, messageBodyLimit) || !validateTaskID(w, req.TaskID) || !validateTurnOptions(w, req.TurnOptions) {
 		return
 	}
 	if len(req.Documents) > 0 && len(req.Images)+len(req.Documents) > maxMessageImages {
@@ -221,14 +238,14 @@ func (c *Workflow) SendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	req.TurnOptions.Documents = documents
 	if len(req.Images) != 0 {
-		paths, err := saveMessageImages(os.Getenv("WORKFLOW_IMAGE_DIR"), r.PathValue("id"), req.Images)
+		paths, err := saveMessageImages(os.Getenv("WORKFLOW_IMAGE_DIR"), req.TaskID, req.Images)
 		if err != nil {
 			writeError(w, 400, "invalid_images", err.Error())
 			return
 		}
 		req.TurnOptions.ImagePaths = paths
 	}
-	if err := c.service.Send(r.Context(), r.PathValue("id"), req.Message, req.TurnOptions); err != nil {
+	if err := c.service.Send(r.Context(), req.TaskID, req.Message, req.TurnOptions); err != nil {
 		removeMessageImages(req.TurnOptions.ImagePaths)
 		writeError(w, 409, "codex_error", err.Error())
 		return
@@ -259,7 +276,11 @@ func validateTurnOptions(w http.ResponseWriter, options codex.TurnOptions) bool 
 }
 
 func (c *Workflow) Stop(w http.ResponseWriter, r *http.Request) {
-	if err := c.service.Stop(r.Context(), r.PathValue("id")); err != nil {
+	var req taskRequest
+	if !decode(w, r, &req) || !validateTaskID(w, req.TaskID) {
+		return
+	}
+	if err := c.service.Stop(r.Context(), req.TaskID); err != nil {
 		writeError(w, 409, "codex_stop_error", err.Error())
 		return
 	}
@@ -267,7 +288,11 @@ func (c *Workflow) Stop(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Workflow) ReleaseSessionLock(w http.ResponseWriter, r *http.Request) {
-	if err := c.service.ReleaseSessionLock(r.Context(), r.PathValue("id")); err != nil {
+	var req taskRequest
+	if !decode(w, r, &req) || !validateTaskID(w, req.TaskID) {
+		return
+	}
+	if err := c.service.ReleaseSessionLock(r.Context(), req.TaskID); err != nil {
 		writeError(w, 409, "codex_lock_release_error", err.Error())
 		return
 	}
@@ -307,7 +332,11 @@ func (c *Workflow) AccountRateLimits(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, limits)
 }
 func (c *Workflow) SQLMigrationPreview(w http.ResponseWriter, r *http.Request) {
-	preview, err := c.service.SQLMigrationPreview(r.Context(), r.PathValue("id"))
+	taskID := taskIDFromQuery(w, r)
+	if taskID == "" {
+		return
+	}
+	preview, err := c.service.SQLMigrationPreview(r.Context(), taskID)
 	if err != nil {
 		writeError(w, 409, "sql_migration_preview_error", err.Error())
 		return
@@ -318,13 +347,14 @@ func (c *Workflow) SQLMigrationPreview(w http.ResponseWriter, r *http.Request) {
 
 func (c *Workflow) Approval(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		taskRequest
 		domain.ApprovalAction
 		codex.TurnOptions
 	}
-	if !decode(w, r, &req) || !validateTurnOptions(w, req.TurnOptions) {
+	if !decode(w, r, &req) || !validateTaskID(w, req.TaskID) || !validateTurnOptions(w, req.TurnOptions) {
 		return
 	}
-	if err := c.service.Approve(r.Context(), r.PathValue("id"), req.ApprovalAction, req.TurnOptions); err != nil {
+	if err := c.service.Approve(r.Context(), req.TaskID, req.ApprovalAction, req.TurnOptions); err != nil {
 		writeError(w, 409, "approval_error", err.Error())
 		return
 	}
@@ -332,18 +362,23 @@ func (c *Workflow) Approval(w http.ResponseWriter, r *http.Request) {
 }
 func (c *Workflow) ArchiveTask(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		taskRequest
 		GroupID string `json:"groupId"`
 	}
-	if r.ContentLength != 0 && !decode(w, r, &req) {
+	if !decode(w, r, &req) || !validateTaskID(w, req.TaskID) {
 		return
 	}
-	c.setTaskArchived(w, r, true, req.GroupID)
+	c.setTaskArchived(w, r, req.TaskID, true, req.GroupID)
 }
 func (c *Workflow) RestoreTask(w http.ResponseWriter, r *http.Request) {
-	c.setTaskArchived(w, r, false, "")
+	var req taskRequest
+	if !decode(w, r, &req) || !validateTaskID(w, req.TaskID) {
+		return
+	}
+	c.setTaskArchived(w, r, req.TaskID, false, "")
 }
-func (c *Workflow) setTaskArchived(w http.ResponseWriter, r *http.Request, archived bool, groupID string) {
-	if err := c.service.SetArchived(r.Context(), r.PathValue("id"), archived, groupID); err != nil {
+func (c *Workflow) setTaskArchived(w http.ResponseWriter, r *http.Request, taskID string, archived bool, groupID string) {
+	if err := c.service.SetArchived(r.Context(), taskID, archived, groupID); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeError(w, 404, "not_found", "任务不存在")
 		} else if errors.Is(err, domain.ErrArchiveGroupNotFound) {
@@ -361,6 +396,27 @@ func (c *Workflow) setTaskArchived(w http.ResponseWriter, r *http.Request, archi
 		"status": status,
 	})
 }
+
+type taskRequest struct {
+	TaskID string `json:"taskId"`
+}
+
+func taskIDFromQuery(w http.ResponseWriter, r *http.Request) string {
+	taskID := r.URL.Query().Get("taskId")
+	if !validateTaskID(w, taskID) {
+		return ""
+	}
+	return taskID
+}
+
+func validateTaskID(w http.ResponseWriter, taskID string) bool {
+	if strings.TrimSpace(taskID) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_task_id", "请提供任务 ID")
+		return false
+	}
+	return true
+}
+
 func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return decodeLimited(w, r, dst, 1<<20)
 }

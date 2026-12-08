@@ -7,6 +7,7 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -41,9 +42,8 @@ func TestSaveMessageImages(t *testing.T) {
 	}
 	t.Setenv("WORKFLOW_IMAGE_DIR", dir)
 	for _, task := range []string{"task", "other-task"} {
-		request := httptest.NewRequest(http.MethodGet, "/", nil)
-		request.SetPathValue("id", task)
-		request.SetPathValue("image", filepath.Base(paths[0]))
+		query := url.Values{"taskId": {task}, "image": {filepath.Base(paths[0])}}
+		request := httptest.NewRequest(http.MethodGet, "/api/tasks/conversation/images?"+query.Encode(), nil)
 		response := httptest.NewRecorder()
 		(&Workflow{}).MessageImage(response, request)
 		if task == "task" {

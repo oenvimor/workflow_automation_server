@@ -36,14 +36,18 @@ func validMessageImageName(prefix, name string) bool {
 }
 
 func (c *Workflow) MessageImage(w http.ResponseWriter, r *http.Request) {
-	taskID, name := r.PathValue("id"), r.PathValue("image")
+	taskID := taskIDFromQuery(w, r)
+	if taskID == "" {
+		return
+	}
+	name := r.URL.Query().Get("image")
 	dir := os.Getenv("WORKFLOW_IMAGE_DIR")
 	if !filepath.IsAbs(dir) {
 		http.NotFound(w, r)
 		return
 	}
 	if !validMessageImageName(messageImagePrefix(taskID), name) {
-		if !validMessageImageName("workbench-image-", name) || !c.hasLegacyMessageImage(r, dir, name) {
+		if !validMessageImageName("workbench-image-", name) || !c.hasLegacyMessageImage(r, taskID, dir, name) {
 			http.NotFound(w, r)
 			return
 		}
@@ -70,8 +74,8 @@ func (c *Workflow) MessageImage(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, name, info.ModTime(), file)
 }
 
-func (c *Workflow) hasLegacyMessageImage(r *http.Request, dir, name string) bool {
-	messages, err := c.service.Conversation(r.Context(), r.PathValue("id"))
+func (c *Workflow) hasLegacyMessageImage(r *http.Request, taskID, dir, name string) bool {
+	messages, err := c.service.Conversation(r.Context(), taskID)
 	if err != nil {
 		return false
 	}

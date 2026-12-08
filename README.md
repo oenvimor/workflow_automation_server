@@ -68,14 +68,14 @@ npm run dev
 - Codex 正在执行或任务已归档时，分支操作禁用，文件状态和差异仍可查看。手动 Git 操作按仓库串行处理；页面约每 10 秒刷新状态，也可手动刷新重新扫描。
 - 后端只接受任务目录范围内的相对仓库选择器，不接受任意外部仓库路径。不会自动暂存、提交、推送、重置文件或自动处理合并冲突。
 
-相关接口：
+任务接口使用固定路径。GET 使用 query，例如 `GET /api/tasks/detail?taskId=任务ID`，任务列表仍使用 `GET /api/tasks`。POST 的任务 ID 放到 JSON body，例如 `POST /api/tasks/stop` 提交 `{"taskId":"任务ID"}`。归档相关的 PATCH 和 DELETE 同样通过 JSON body 传入 `taskId` 或 `groupId`。
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| GET | `/api/tasks/{id}/git/repositories` | 扫描，返回 `list` 和扫描是否受限的 `limited` |
-| GET | `/api/tasks/{id}/git?repository=backend` | 读取指定仓库状态，任务目录本身的仓库使用 `repository=.` |
-| GET | `/api/tasks/{id}/git/diff?repository=backend&path=app.go` | 返回 `staged`、`unstaged`、`content`、`binary`、`truncated` |
-| POST | `/api/tasks/{id}/git` | JSON：`repository`、`operation`、可选 `branch` |
+| GET | `/api/tasks/git/repositories?taskId=任务ID` | 扫描，返回 `list` 和扫描是否受限的 `limited` |
+| GET | `/api/tasks/git?taskId=任务ID&repository=backend` | 读取指定仓库状态，任务目录本身的仓库使用 `repository=.` |
+| GET | `/api/tasks/git/diff?taskId=任务ID&repository=backend&path=app.go` | 返回 `staged`、`unstaged`、`content`、`binary`、`truncated` |
+| POST | `/api/tasks/git` | JSON：`taskId`、`repository`、`operation`、可选 `branch` |
 
 `operation` 可取 `checkout`（本地分支）、`track`（远程分支）、`create`（新建分支）、`fetch`、`pull`、`push`（推送到当前分支上游）。Git 操作不等待终端密码输入，错误会显示在源代码管理面板。
 

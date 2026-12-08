@@ -13,13 +13,14 @@ func (c *Workflow) BrowseDirectories(w http.ResponseWriter, r *http.Request) {
 
 func (c *Workflow) AnswerUserInput(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		taskRequest
 		RequestID string              `json:"requestId"`
 		Answers   map[string][]string `json:"answers"`
 	}
-	if !decode(w, r, &req) {
+	if !decode(w, r, &req) || !validateTaskID(w, req.TaskID) {
 		return
 	}
-	if err := c.service.AnswerUserInput(r.Context(), r.PathValue("id"), req.RequestID, req.Answers); err != nil {
+	if err := c.service.AnswerUserInput(r.Context(), req.TaskID, req.RequestID, req.Answers); err != nil {
 		writeError(w, http.StatusConflict, "user_input_error", err.Error())
 		return
 	}
