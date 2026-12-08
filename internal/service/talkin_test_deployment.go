@@ -58,6 +58,11 @@ func (w *Workflow) talkinTestServices(ctx context.Context, task domain.Task, arg
 			}
 		}
 		for _, file := range changedFiles {
+			// The root Makefile supports building the services selected from
+			// direct changes. A Makefile-only release still has no service scope.
+			if file == "Makefile" && len(directServices) > 0 {
+				continue
+			}
 			service := talkingoServicePath(file)
 			if service == "" {
 				owner := talkingoProtoOwner(file)

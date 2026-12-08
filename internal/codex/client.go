@@ -86,11 +86,12 @@ type Activity struct {
 var configurationMu sync.RWMutex
 
 type TurnOptions struct {
-	ImagePaths      []string `json:"-"`
-	Mode            string   `json:"mode,omitempty"`
-	Model           string   `json:"model"`
-	ReasoningEffort string   `json:"reasoningEffort,omitempty"`
-	ServiceTier     string   `json:"serviceTier,omitempty"`
+	Documents       []Document `json:"-"`
+	ImagePaths      []string   `json:"-"`
+	Mode            string     `json:"mode,omitempty"`
+	Model           string     `json:"model"`
+	ReasoningEffort string     `json:"reasoningEffort,omitempty"`
+	ServiceTier     string     `json:"serviceTier,omitempty"`
 }
 type Message struct {
 	Activities     []Activity `json:"activities,omitempty"`
@@ -102,6 +103,7 @@ type Message struct {
 	Text           string     `json:"text"`
 	Steps          []Step     `json:"steps,omitempty"`
 	Images         []string   `json:"images,omitempty"`
+	Documents      []string   `json:"documents,omitempty"`
 }
 
 func sortModelsByVersion(models []map[string]any) {
@@ -269,7 +271,7 @@ func refreshModels() error {
 	return nil
 }
 
-func SteerActive(threadID, message string, images []string) error {
+func SteerActive(threadID, message string, options TurnOptions) error {
 	configurationMu.RLock()
 	defer configurationMu.RUnlock()
 	registry.Lock()
@@ -284,7 +286,7 @@ func SteerActive(threadID, message string, images []string) error {
 	if turnID == "" {
 		return errors.New("The Codex turn has finished. Send the message again to start a new turn.")
 	}
-	return p.steer(threadID, turnID, message, images)
+	return p.steer(threadID, turnID, appendDocuments(message, options.Documents), options.ImagePaths)
 }
 
 func Models() ([]map[string]any, error) {
@@ -436,17 +438,19 @@ func SendWithOptions(threadID, prompt string, callbacks Callbacks, options TurnO
 		next.ServiceTier = options.ServiceTier
 	}
 	if turnID != "" {
-		if err := p.steer(threadID, turnID, prompt, options.ImagePaths); err == nil {
+		if err := p.steer(threadID, turnID, appendDocuments(prompt, options.Documents), options.ImagePaths); err == nil {
 			p.turnOptions = next
 			return nil
 		} else if p.currentTurnID() == turnID {
 			return err
 		}
 	}
+	next.Documents = options.Documents
 	next.ImagePaths = options.ImagePaths
 	if err := p.turn(threadID, prompt, next); err != nil {
 		return err
 	}
+	next.Documents = nil
 	next.ImagePaths = nil
 	p.turnOptions = next
 	return nil
@@ -647,7 +651,8 @@ func appendTurnMessages(messages []Message, turnID, status string, items []json.
 			}
 			if text.Len() > 0 || len(images) > 0 {
 				flushReply()
-				messages = append(messages, Message{TurnID: turnID, Role: "user", Text: text.String(), Images: images, CreatedAt: conversationTimestamp(item.StartedAtMs, startedAt)})
+				prompt, documents := splitDocuments(text.String())
+				messages = append(messages, Message{TurnID: turnID, Role: "user", Text: prompt, Documents: documents, Images: images, CreatedAt: conversationTimestamp(item.StartedAtMs, startedAt)})
 			}
 		case "agentMessage", "plan":
 			if item.Text != "" {
@@ -1180,7 +1185,7 @@ func turnInput(prompt string, imagePaths []string) []map[string]any {
 }
 
 func (p *process) turn(threadID, prompt string, options TurnOptions) error {
-	params := map[string]any{"threadId": threadID, "approvalPolicy": "never", "sandboxPolicy": map[string]any{"type": "dangerFullAccess"}, "input": turnInput(prompt, options.ImagePaths)}
+	params := map[string]any{"threadId": threadID, "approvalPolicy": "never", "sandboxPolicy": map[string]any{"type": "dangerFullAccess"}, "input": turnInput(appendDocuments(prompt, options.Documents), options.ImagePaths)}
 	if options.ServiceTier != "" {
 		params["serviceTier"] = options.ServiceTier
 	}

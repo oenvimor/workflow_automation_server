@@ -202,13 +202,24 @@ func (c *Workflow) ConversationEvents(w http.ResponseWriter, r *http.Request) {
 }
 func (c *Workflow) SendMessage(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Message string   `json:"message"`
-		Images  []string `json:"images"`
+		Message   string            `json:"message"`
+		Images    []string          `json:"images"`
+		Documents []messageDocument `json:"documents"`
 		codex.TurnOptions
 	}
 	if !decodeLimited(w, r, &req, messageBodyLimit) || !validateTurnOptions(w, req.TurnOptions) {
 		return
 	}
+	if len(req.Documents) > 0 && len(req.Images)+len(req.Documents) > maxMessageImages {
+		writeError(w, 400, "invalid_attachments", "每条消息最多添加 4 个附件")
+		return
+	}
+	documents, err := readMessageDocuments(req.Documents)
+	if err != nil {
+		writeError(w, 400, "invalid_documents", err.Error())
+		return
+	}
+	req.TurnOptions.Documents = documents
 	if len(req.Images) != 0 {
 		paths, err := saveMessageImages(os.Getenv("WORKFLOW_IMAGE_DIR"), r.PathValue("id"), req.Images)
 		if err != nil {

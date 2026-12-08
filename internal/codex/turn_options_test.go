@@ -59,6 +59,7 @@ func TestTurnSendsReasoningEffortWithCollaborationMode(t *testing.T) {
 
 	options := TurnOptions{
 		ImagePaths:      []string{"/tmp/example.png"},
+		Documents:       []Document{{Name: "报告.docx", Content: "实际文档正文"}},
 		Model:           "gpt-6.2-sol",
 		ReasoningEffort: "max",
 		ServiceTier:     "priority",
@@ -76,6 +77,12 @@ func TestTurnSendsReasoningEffortWithCollaborationMode(t *testing.T) {
 		t.Fatalf("image was not passed to Codex: %+v", request.Params.Input)
 	}
 
+	prompt, names := splitDocuments(request.Params.Input[0]["text"])
+	if prompt != "Phase: plan." || len(names) != 1 || names[0] != "报告.docx" ||
+		request.Params.Input[0]["text"] != appendDocuments(prompt, options.Documents) {
+		t.Fatalf("document content was not passed to Codex: %+v", request.Params.Input)
+	}
+
 	if err := Send(threadID, "Phase: development.", Callbacks{}); err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +90,7 @@ func TestTurnSendsReasoningEffortWithCollaborationMode(t *testing.T) {
 	if mode.Mode != "default" || mode.Settings["reasoning_effort"] != "max" {
 		t.Fatalf("follow-up turn lost its reasoning effort: %+v", mode)
 	}
-	if len(request.Params.Input) != 1 {
+	if len(request.Params.Input) != 1 || request.Params.Input[0]["text"] != "Phase: development." {
 		t.Fatalf("previous attachment leaked into next turn: %+v", request.Params.Input)
 	}
 

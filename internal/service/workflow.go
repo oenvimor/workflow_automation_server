@@ -444,8 +444,8 @@ func (w *Workflow) MoveArchivedTask(ctx context.Context, id, groupID string) err
 
 func (w *Workflow) Send(ctx context.Context, id, message string, options codex.TurnOptions) error {
 	message = strings.TrimSpace(message)
-	if message == "" && len(options.ImagePaths) == 0 {
-		return errors.New("请输入指令或添加图片")
+	if message == "" && len(options.ImagePaths) == 0 && len(options.Documents) == 0 {
+		return errors.New("请输入指令或添加附件")
 	}
 	run := w.conversationStreams.developmentRun(id)
 	run.mu.Lock()
@@ -458,7 +458,7 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 		return errors.New("任务已归档，请先恢复后再发送指令")
 	}
 	if task.CodexThreadID != "" && codex.IsActive(task.CodexThreadID) {
-		return codex.SteerActive(task.CodexThreadID, message, options.ImagePaths)
+		return codex.SteerActive(task.CodexThreadID, message, options)
 	}
 	if task.Result["sqlMigrationInProgress"] != nil {
 		return errors.New("Codex 正在执行测试库 SQL 迁移，请等待本轮结束")

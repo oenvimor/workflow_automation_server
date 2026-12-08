@@ -79,6 +79,10 @@ func TestTalkinTestDeploymentRunsBackfillAfterRollout(t *testing.T) {
 	runGit(root, "add", ".")
 	runGit(root, "commit", "-m", "baseline")
 	target := runGit(root, "rev-parse", "HEAD")
+	write(filepath.Join(root, "Makefile"), "docker-build:\n\tDOCKER_BUILDKIT=1 docker build .\n", 0644)
+	runGit(root, "add", "Makefile")
+	runGit(root, "commit", "-m", "change build flags")
+	makefileOnly := runGit(root, "rev-parse", "HEAD")
 	write(filepath.Join(root, "app/user/main.go"), "package main", 0644)
 	write(filepath.Join(root, "proto/defs/user/user.proto"), "syntax = \"proto3\";", 0644)
 	write(filepath.Join(root, "proto/gen/proto/user/user.pb.go"), "package user", 0644)
@@ -91,6 +95,13 @@ func TestTalkinTestDeploymentRunsBackfillAfterRollout(t *testing.T) {
 	}
 	task := domain.Task{ID: "task", RepositoryPath: dir, Result: result}
 	w := New(&talkinDeploymentStore{recoveryStore{task: &task, statuses: map[string]string{}}})
+	sharedOnlyTask := task
+	sharedOnlyTask.Result = map[string]any{
+		"releaseGitRepositories": []releaseRepository{{Path: "talkingo", Target: target, Merged: makefileOnly, Done: true}},
+	}
+	if _, err := w.talkinTestServices(ctx, sharedOnlyTask, nil); err == nil || !strings.Contains(err.Error(), "共享路径：Makefile") {
+		t.Fatalf("Makefile alone must not select services: %v", err)
+	}
 	automatic := copyMap(result)
 	automatic["deploymentParameterCheckPending"] = true
 	automatic["deploymentParameterCheck"] = map[string]any{"decision": "required"}
