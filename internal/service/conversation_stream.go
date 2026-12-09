@@ -9,6 +9,7 @@ import (
 
 // ConversationUpdate carries one assistant turn update to an open workbench session.
 type ConversationUpdate struct {
+	Failure        string                  `json:"failure,omitempty"`
 	Activities     []codex.Activity        `json:"activities,omitempty"`
 	Reconnect      *codex.Reconnect        `json:"reconnect,omitempty"`
 	StartedAt      *time.Time              `json:"startedAt,omitempty"`
@@ -47,6 +48,7 @@ type conversationState struct {
 	planTurnPending      bool
 	planContinuationSent bool
 	currentText          strings.Builder
+	lastCompleteFailure  string
 	lastComplete         string
 	lastCompleteFinal    string
 	pendingUserInputs    []*codex.UserInputRequest
@@ -105,6 +107,7 @@ func (h *conversationHub) publish(taskID string, update ConversationUpdate) {
 			return
 		}
 	case "process_exited":
+		state.lastCompleteFailure = ""
 		state.active = false
 		state.restarting = false
 		state.lastComplete = state.currentText.String()
@@ -172,6 +175,7 @@ func (h *conversationHub) publish(taskID string, update ConversationUpdate) {
 		state.active = false
 		state.reconnect = nil
 		state.pendingUserInputs = nil
+		state.lastCompleteFailure = update.Failure
 		state.lastComplete = update.Text
 		state.lastCompleteFinal = update.Text
 		if state.lastComplete == "" {
@@ -257,6 +261,7 @@ func (h *conversationHub) subscribe(taskID string) ([]ConversationUpdate, <-chan
 			Activities: append([]codex.Activity(nil), state.activities...),
 			Restarting: state.restarting,
 			Text:       state.lastComplete,
+			Failure:    state.lastCompleteFailure,
 			FinalText:  &finalText,
 			Completed:  true,
 			Steps:      append([]codex.Step(nil), state.steps...),

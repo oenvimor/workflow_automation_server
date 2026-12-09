@@ -35,7 +35,32 @@ type TurnResult struct {
 	Summary string
 	Status  string
 	Error   string
+	Failure string
 }
+type turnError struct {
+	Message string          `json:"message"`
+	Info    json.RawMessage `json:"codexErrorInfo"`
+}
+
+func (e *turnError) failure(status string) string {
+	if status == "interrupted" {
+		return ""
+	}
+	if e != nil {
+		message := strings.ToLower(e.Message)
+		info := strings.ToLower(string(e.Info))
+		if strings.Contains(message, "usage limit") || strings.Contains(message, "usage_limit") ||
+			strings.Contains(info, "usagelimit") || strings.Contains(info, "usage_limit") {
+			return "usage_limit"
+		}
+		return "failed"
+	}
+	if status == "failed" {
+		return "failed"
+	}
+	return ""
+}
+
 type Callbacks struct {
 	OnExited            func()
 	OnRestarting        func(bool)
@@ -94,6 +119,7 @@ type TurnOptions struct {
 	ServiceTier     string     `json:"serviceTier,omitempty"`
 }
 type Message struct {
+	Failure        string     `json:"failure,omitempty"`
 	Activities     []Activity `json:"activities,omitempty"`
 	FinalText      *string    `json:"finalText,omitempty"`
 	ElapsedSeconds *int64     `json:"elapsedSeconds,omitempty"`
@@ -558,6 +584,7 @@ func Read(ctx context.Context, threadID string) ([]Message, error) {
 				Status      string            `json:"status"`
 				StartedAt   int64             `json:"startedAt"`
 				CompletedAt int64             `json:"completedAt"`
+				Error       *turnError        `json:"error"`
 			} `json:"turns"`
 		} `json:"thread"`
 	}
@@ -567,6 +594,19 @@ func Read(ctx context.Context, threadID string) ([]Message, error) {
 	messages := []Message{}
 	for _, turn := range result.Thread.Turns {
 		messages = appendTurnMessages(messages, turn.ID, turn.Status, turn.Items, turn.StartedAt, turn.CompletedAt)
+		if failure := turn.Error.failure(turn.Status); failure != "" {
+			last := len(messages) - 1
+			if last >= 0 && messages[last].TurnID == turn.ID && messages[last].Role == "codex" {
+				messages[last].Failure = failure
+			} else {
+				reply := Message{TurnID: turn.ID, Role: "codex", Failure: failure, CreatedAt: conversationTimestamp(0, turn.CompletedAt)}
+				if turn.StartedAt > 0 && turn.CompletedAt >= turn.StartedAt {
+					elapsed := turn.CompletedAt - turn.StartedAt
+					reply.ElapsedSeconds = &elapsed
+				}
+				messages = append(messages, reply)
+			}
+		}
 	}
 	return messages, nil
 }
@@ -1060,11 +1100,9 @@ func (p *process) handleNotification(msg response) {
 	}
 	var params struct {
 		Turn struct {
-			Status string `json:"status"`
-			Error  *struct {
-				Message string `json:"message"`
-			} `json:"error"`
-			Items []struct {
+			Status string     `json:"status"`
+			Error  *turnError `json:"error"`
+			Items  []struct {
 				Phase string `json:"phase"`
 				Type  string `json:"type"`
 				Text  string `json:"text"`
@@ -1098,6 +1136,7 @@ func (p *process) handleNotification(msg response) {
 		Text:    text,
 		Summary: finalSummary,
 		Status:  params.Turn.Status,
+		Failure: params.Turn.Error.failure(params.Turn.Status),
 	}
 	if params.Turn.Error != nil {
 		result.Error = params.Turn.Error.Message

@@ -1132,9 +1132,10 @@ func (w *Workflow) callbacks(taskID string) codex.Callbacks {
 				turn.Summary = turn.Text
 			}
 			w.conversationStreams.publish(taskID, ConversationUpdate{
-				Type:   "turn_completed",
-				Status: turn.Status,
-				Text:   turn.Summary,
+				Type:    "turn_completed",
+				Status:  turn.Status,
+				Failure: turn.Failure,
+				Text:    turn.Summary,
 			})
 			if turn.Status != "interrupted" && !readyPlan && turn.Phase != planQAPhase {
 				w.handleTurn(taskID, turn)
