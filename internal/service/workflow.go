@@ -124,23 +124,18 @@ func (w *Workflow) RecoverPausedTasks(ctx context.Context) error {
 }
 
 func (w *Workflow) Status(ctx context.Context) (domain.SystemStatus, error) {
-	mysqlState := "online"
-	if err := w.repo.Ping(ctx); err != nil {
-		mysqlState = "error"
-	}
-	codexState := "available"
-	bin := os.Getenv("CODEX_BIN")
-	if bin == "" {
-		bin = "codex"
-	}
-	if _, err := exec.LookPath(bin); err != nil {
-		codexState = "unavailable"
+	session, tools := codex.CheckConnections(ctx, "mysql_tool", "apifox_tool")
+	state := func(available bool) string {
+		if available {
+			return "available"
+		}
+		return "unavailable"
 	}
 	return domain.SystemStatus{
 		Connections: domain.ConnectionStatus{
-			Apifox: "codex_mcp",
-			Codex:  codexState,
-			MySQL:  mysqlState,
+			Apifox: state(tools["apifox_tool"]),
+			Codex:  state(session),
+			MySQL:  state(tools["mysql_tool"]),
 		},
 	}, nil
 }
