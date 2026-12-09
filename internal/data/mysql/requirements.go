@@ -1,0 +1,166 @@
+package mysql
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"workflow-automation/internal/domain"
+)
+
+const requirementTable = "workflow_requirements"
+
+type requirementRow struct {
+	ID, Title, Body, SourceURL, Priority string
+	DueDate                              *time.Time
+	TaskID, TaskPhase, TaskStatus        *string
+	TaskArchived                         bool
+	CreatedAt, UpdatedAt                 time.Time
+}
+
+func (row requirementRow) requirement() domain.Requirement {
+	item := domain.Requirement{
+		ID: row.ID, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+		TaskArchived: row.TaskArchived,
+		RequirementInput: domain.RequirementInput{
+			Title: row.Title, Body: row.Body, SourceURL: row.SourceURL, Priority: row.Priority,
+		},
+	}
+	if row.DueDate != nil {
+		item.DueDate = row.DueDate.Format(time.DateOnly)
+	}
+	if row.TaskID != nil {
+		item.TaskID = *row.TaskID
+	}
+	if row.TaskPhase != nil {
+		item.TaskPhase = *row.TaskPhase
+	}
+	if row.TaskStatus != nil {
+		item.TaskStatus = *row.TaskStatus
+	}
+	return item
+}
+
+func requirementQuery(db *gorm.DB) *gorm.DB {
+	return db.Table(requirementTable + " AS r").
+		Select("r.*, t.phase AS task_phase, t.status AS task_status, t.archived_at IS NOT NULL AS task_archived").
+		Joins("LEFT JOIN workflow_tasks AS t ON t.id = CONVERT(r.task_id USING ascii)")
+}
+
+func (s *Store) ListRequirements(ctx context.Context, filter domain.RequirementFilter) (domain.RequirementPage, error) {
+	query := s.db.WithContext(ctx).Table(requirementTable + " AS r")
+	switch filter.Status {
+	case "converted":
+		query = query.Where("r.task_id IS NOT NULL")
+	case "", "pending":
+		query = query.Where("r.task_id IS NULL")
+	}
+	if filter.Priority != "" {
+		query = query.Where("r.priority = ?", filter.Priority)
+	}
+	if filter.Keyword != "" {
+		pattern := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(filter.Keyword) + "%"
+		query = query.Where("r.title LIKE ? ESCAPE '!'", pattern)
+	}
+	pageSize := filter.PageSize
+	switch pageSize {
+	case 10, 20, 50, 100:
+	default:
+		pageSize = domain.RequirementPageSize
+	}
+	page := domain.RequirementPage{List: []domain.Requirement{}, PageSize: pageSize}
+	if err := query.Count(&page.Total).Error; err != nil {
+		return page, err
+	}
+	lastPage := int((page.Total + int64(page.PageSize) - 1) / int64(page.PageSize))
+	page.Page = min(max(filter.Page, 1), max(lastPage, 1))
+	// The list displays titles and metadata. Full text is read by the detail endpoint.
+	var rows []requirementRow
+	err := requirementQuery(query).Select("r.id, r.title, r.source_url, r.priority, r.due_date, r.task_id, r.created_at, r.updated_at, t.phase AS task_phase, t.status AS task_status, t.archived_at IS NOT NULL AS task_archived").
+		Order("CASE r.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, r.created_at DESC, r.id DESC").Limit(page.PageSize).Offset((page.Page - 1) * page.PageSize).Find(&rows).Error
+	for _, row := range rows {
+		page.List = append(page.List, row.requirement())
+	}
+	return page, err
+}
+
+func (s *Store) GetRequirement(ctx context.Context, id string) (domain.Requirement, error) {
+	var row requirementRow
+	err := requirementQuery(s.db.WithContext(ctx).Table(requirementTable+" AS r")).Take(&row, "r.id = ?", id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		err = domain.ErrRequirementNotFound
+	}
+	return row.requirement(), err
+}
+
+func requirementFields(input domain.RequirementInput) map[string]any {
+	var dueDate any
+	if input.DueDate != "" {
+		dueDate = input.DueDate
+	}
+	return map[string]any{
+		"title": input.Title, "body": input.Body, "source_url": input.SourceURL,
+		"priority": input.Priority, "due_date": dueDate, "updated_at": time.Now().UTC(),
+	}
+}
+
+func (s *Store) CreateRequirement(ctx context.Context, item domain.Requirement) error {
+	fields := requirementFields(item.RequirementInput)
+	fields["id"], fields["created_at"], fields["updated_at"] = item.ID, item.CreatedAt, item.UpdatedAt
+	return s.db.WithContext(ctx).Table(requirementTable).Create(fields).Error
+}
+
+func (s *Store) UpdateRequirement(ctx context.Context, id string, input domain.RequirementInput) error {
+	result := s.db.WithContext(ctx).Table(requirementTable).Where("id = ? AND task_id IS NULL", id).
+		Updates(requirementFields(input))
+	if result.Error != nil || result.RowsAffected != 0 {
+		return result.Error
+	}
+	return s.checkRequirementWritable(ctx, id)
+}
+
+// DeleteRequirement is idempotent for a missing requirement. Converted requirements are read-only.
+func (s *Store) DeleteRequirement(ctx context.Context, id string) error {
+	result := s.db.WithContext(ctx).Exec("DELETE FROM "+requirementTable+" WHERE id = ? AND task_id IS NULL", id)
+	if result.Error != nil || result.RowsAffected != 0 {
+		return result.Error
+	}
+	err := s.checkRequirementWritable(ctx, id)
+	if errors.Is(err, domain.ErrRequirementNotFound) {
+		return nil
+	}
+	return err
+}
+
+func (s *Store) checkRequirementWritable(ctx context.Context, id string) error {
+	item, err := s.GetRequirement(ctx, id)
+	if err == nil && item.TaskID != "" {
+		return domain.ErrRequirementReadOnly
+	}
+	return err
+}
+
+func (s *Store) CreateTaskForRequirement(ctx context.Context, id string, task domain.Task) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row requirementRow
+		err := tx.Table(requirementTable).Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("id, task_id").Take(&row, "id = ?", id).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return domain.ErrRequirementNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if row.TaskID != nil {
+			return &domain.RequirementConverted{TaskID: *row.TaskID}
+		}
+		if err := insertTask(tx, task); err != nil {
+			return err
+		}
+		return tx.Table(requirementTable).Where("id = ?", id).
+			Updates(map[string]any{"task_id": task.ID, "updated_at": time.Now().UTC()}).Error
+	})
+}

@@ -66,20 +66,17 @@ func (s *Store) Ping(ctx context.Context) error {
 }
 
 func (s *Store) CreateTask(ctx context.Context, task domain.Task) error {
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		record := taskRecordFromDomain(task)
-		if err := tx.Create(&record).Error; err != nil {
-			return err
-		}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return insertTask(tx, task) })
+}
 
-		event := eventRecord{
-			TaskID:    task.ID,
-			Kind:      "system",
-			Message:   "任务已创建，正在启动 Codex 会话",
-			CreatedAt: task.CreatedAt,
-		}
-		return tx.Create(&event).Error
-	})
+func insertTask(tx *gorm.DB, task domain.Task) error {
+	record := taskRecordFromDomain(task)
+	if err := tx.Create(&record).Error; err != nil {
+		return err
+	}
+	return tx.Create(&eventRecord{
+		TaskID: task.ID, Kind: "system", Message: "任务已创建，正在启动 Codex 会话", CreatedAt: task.CreatedAt,
+	}).Error
 }
 
 func (s *Store) SetSession(ctx context.Context, id, thread string) error {

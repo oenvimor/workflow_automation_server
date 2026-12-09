@@ -72,10 +72,15 @@ func (c *Workflow) CreateTask(w http.ResponseWriter, r *http.Request) {
 		RepositoryPath         string   `json:"repositoryPath"`
 		Requirement            string   `json:"requirement"`
 		ImplementationApproach string   `json:"implementationApproach"`
+		RequirementID          string   `json:"requirementId"`
 		Images                 []string `json:"images"`
 	}
 	if !decodeLimited(w, r, &req, messageBodyLimit) {
 		log.Printf("http create_task: stage=decode failed")
+		return
+	}
+	if req.RequirementID != "" && (len(req.RequirementID) != 36 || uuid.Validate(req.RequirementID) != nil) {
+		writeError(w, http.StatusBadRequest, "invalid_requirement_id", "需求 ID 无效")
 		return
 	}
 	log.Printf("http create_task: stage=service_create started")
@@ -89,10 +94,24 @@ func (c *Workflow) CreateTask(w http.ResponseWriter, r *http.Request) {
 		}
 		options.ImagePaths = paths
 	}
-	t, err := c.service.Create(r.Context(), id, req.RepositoryPath, req.Requirement, req.ImplementationApproach, options)
+	t, err := c.service.Create(r.Context(), id, req.RepositoryPath, req.Requirement, req.ImplementationApproach, req.RequirementID, options)
 	if err != nil {
 		if t.ID == "" {
 			removeMessageImages(options.ImagePaths)
+		}
+		var converted *domain.RequirementConverted
+		if errors.As(err, &converted) {
+			task, loadErr := c.service.Get(r.Context(), converted.TaskID)
+			if loadErr != nil {
+				writeRequirementError(w, loadErr)
+				return
+			}
+			writeJSON(w, http.StatusOK, task)
+			return
+		}
+		if errors.Is(err, domain.ErrRequirementNotFound) {
+			writeRequirementError(w, err)
+			return
 		}
 		log.Printf("http create_task: stage=service_create failed err=%v", err)
 		status := 400

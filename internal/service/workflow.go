@@ -144,7 +144,18 @@ func (w *Workflow) Status(ctx context.Context) (domain.SystemStatus, error) {
 	}, nil
 }
 
-func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementationApproach string, options codex.TurnOptions) (domain.Task, error) {
+func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementationApproach, requirementID string, options codex.TurnOptions) (domain.Task, error) {
+	if requirementID != "" {
+		item, err := w.repo.GetRequirement(ctx, requirementID)
+		switch {
+		case errors.Is(err, domain.ErrRequirementNotFound):
+			return domain.Task{}, err
+		case err != nil:
+			return domain.Task{}, &PersistenceError{Err: err}
+		case item.TaskID != "":
+			return domain.Task{}, &domain.RequirementConverted{TaskID: item.TaskID}
+		}
+	}
 	log.Printf("task create: stage=validate repository_path=%q", path)
 	path = strings.TrimSpace(path)
 	requirement = strings.TrimSpace(requirement)
@@ -193,13 +204,22 @@ func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementa
 	}
 	// Persist the task before starting Codex so startup failures remain visible in the task list.
 	log.Printf("task create: task_id=%s stage=persist_task started", task.ID)
-	if err := w.repo.CreateTask(ctx, task); err != nil {
+	if err := w.persistTask(ctx, requirementID, task); err != nil {
+		if isRequirementConflict(err) {
+			return domain.Task{}, err
+		}
 		log.Printf("task create: task_id=%s stage=persist_task failed err=%v", task.ID, err)
 		return domain.Task{}, &PersistenceError{
 			Err: err,
 		}
 	}
 	log.Printf("task create: task_id=%s stage=persist_task complete", task.ID)
+	if requirementID != "" {
+		// Once committed, the linked task owns startup even if the browser disconnects.
+		startupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		defer cancel()
+		ctx = startupCtx
+	}
 	log.Printf("task create: task_id=%s stage=start_codex started repository_path=%q", task.ID, path)
 	thread, err := codex.Start(path, w.callbacks(task.ID))
 	if err != nil {
@@ -249,6 +269,13 @@ func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementa
 	}
 	log.Printf("task create: task_id=%s stage=complete status=%s", task.ID, createdTask.Status)
 	return withExecutionState(createdTask), nil
+}
+
+func (w *Workflow) persistTask(ctx context.Context, requirementID string, task domain.Task) error {
+	if requirementID != "" {
+		return w.repo.CreateTaskForRequirement(ctx, requirementID, task)
+	}
+	return w.repo.CreateTask(ctx, task)
 }
 
 func fallbackTaskTitle(requirement string) string {

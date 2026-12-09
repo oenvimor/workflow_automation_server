@@ -8,6 +8,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"workflow-automation/internal/domain"
+	"workflow-automation/migrations"
 )
 
 // Migrate creates missing tables, then applies the data-preserving workflow migrations.
@@ -58,12 +59,15 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 	}
 
 	// GORM does not remove obsolete columns during AutoMigrate, so version 4 drops rules_json explicitly.
-	return applyMigration(db, 4, func(tx *gorm.DB) error {
+	if err := applyMigration(db, 4, func(tx *gorm.DB) error {
 		if tx.Migrator().HasColumn(&taskRecord{}, "rules_json") {
 			return tx.Migrator().DropColumn(&taskRecord{}, "rules_json")
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	return applyMigration(db, 5, func(tx *gorm.DB) error { return tx.Exec(migrations.CreateRequirements).Error })
 }
 
 // applyMigration skips completed versions and records a version only after its changes succeed.

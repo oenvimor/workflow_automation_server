@@ -20,6 +20,8 @@ func New(workflow *controller.Workflow) http.Handler {
 	registerArchiveGroupRoutes(mux, workflow) // 归档分组管理
 	registerGitRoutes(mux, workflow)          // Git 仓库操作
 
+	registerRequirementRoutes(mux, workflow)
+
 	return securityHeaders(mux)
 }
 

@@ -10,11 +10,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 type stableReleaseState struct {
-	Status  string `json:"status"`
-	Message string `json:"message"`
+	Status    string     `json:"status"`
+	Message   string     `json:"message"`
+	UpdatedAt *time.Time `json:"updatedAt,omitempty"`
 }
 
 func stableReleasePaths() (script, stateDirectory string, err error) {
@@ -44,14 +46,21 @@ func (c *Workflow) StableReleaseStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := stableReleaseState{Status: "idle"}
-	data, err := os.ReadFile(filepath.Join(directory, "state.json"))
+	file, err := os.Open(filepath.Join(directory, "state.json"))
 	if err == nil {
-		err = json.Unmarshal(data, &state)
+		defer file.Close()
+		err = json.NewDecoder(file).Decode(&state)
+		info, statErr := file.Stat()
+		if statErr == nil {
+			updatedAt := info.ModTime().UTC()
+			state.UpdatedAt = &updatedAt
+		}
 		if err == nil && state.Status == "running" {
 			lock, lockErr := os.Open(filepath.Join(directory, "release.lock"))
 			if lockErr == nil {
 				if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
-					state = stableReleaseState{Status: "failed", Message: "更新流程已中断，请查看发布日志后重试。"}
+					state.Status = "failed"
+					state.Message = "更新流程已中断，请查看发布日志后重试。"
 				}
 				_ = lock.Close()
 			}
