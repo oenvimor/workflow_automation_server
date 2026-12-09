@@ -14,8 +14,8 @@ import urllib.request
 
 REPOSITORIES = {"前端": "workflow_automation_frontend", "后端": "workflow_automation_server"}
 LOCAL = Path(__file__).resolve().parents[3]
-ITERATION = LOCAL / "copy"
-STABLE = LOCAL / "workflow_automation"
+ITERATION = LOCAL / "wf"
+STABLE = LOCAL / "workflow"
 STATE_DIR = STABLE / ".workbench-release"
 STATE_FILE = STATE_DIR / "state.json"
 

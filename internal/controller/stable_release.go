@@ -24,7 +24,7 @@ func stableReleasePaths() (script, stateDirectory string, err error) {
 	}
 	local := filepath.Dir(filepath.Dir(cwd))
 	return filepath.Join(cwd, "scripts", "release-stable.py"),
-		filepath.Join(local, "workflow_automation", ".workbench-release"), nil
+		filepath.Join(local, "workflow", ".workbench-release"), nil
 }
 
 func localReleaseRequest(r *http.Request) bool {
