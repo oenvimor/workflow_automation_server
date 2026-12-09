@@ -123,6 +123,10 @@ func (w *Workflow) RecoverPausedTasks(ctx context.Context) error {
 	return nil
 }
 
+func (w *Workflow) Health(ctx context.Context) error {
+	return w.repo.Ping(ctx)
+}
+
 func (w *Workflow) Status(ctx context.Context) (domain.SystemStatus, error) {
 	session, tools := codex.CheckConnections(ctx, "mysql_tool", "apifox_tool")
 	state := func(available bool) string {

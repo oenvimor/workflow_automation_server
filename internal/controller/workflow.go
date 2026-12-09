@@ -48,8 +48,7 @@ func NewWorkflow(s *service.Workflow) *Workflow {
 	}
 }
 func (c *Workflow) Health(w http.ResponseWriter, r *http.Request) {
-	v, _ := c.service.Status(r.Context())
-	if v.Connections.MySQL != "online" {
+	if err := c.service.Health(r.Context()); err != nil {
 		writeError(w, 503, "mysql_unavailable", "MySQL 不可用")
 		return
 	}
