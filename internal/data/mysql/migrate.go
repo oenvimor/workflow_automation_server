@@ -67,7 +67,19 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 	}); err != nil {
 		return err
 	}
-	return applyMigration(db, 5, func(tx *gorm.DB) error { return tx.Exec(migrations.CreateRequirements).Error })
+	if err := applyMigration(db, 5, func(tx *gorm.DB) error { return tx.Exec(migrations.CreateRequirements).Error }); err != nil {
+		return err
+	}
+	return applyMigration(db, 6, func(tx *gorm.DB) error {
+		var columns int
+		if err := tx.Raw("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?", requirementTable, "images_json").Scan(&columns).Error; err != nil {
+			return err
+		}
+		if columns > 0 {
+			return nil
+		}
+		return tx.Exec(migrations.AddRequirementContent).Error
+	})
 }
 
 // applyMigration skips completed versions and records a version only after its changes succeed.

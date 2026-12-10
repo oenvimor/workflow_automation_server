@@ -39,3 +39,23 @@ func TestRequirementInputRejectsInvalidFields(t *testing.T) {
 		})
 	}
 }
+
+func TestRequirementContentKeepsImagesReferencedInTables(t *testing.T) {
+	const id = "5e26526e-c314-42ac-b7f4-f2d01580e87f"
+	const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3VwAAAAASUVORK5CYII="
+	ref := "![图片](requirement-image:" + id + ")"
+	input := domain.RequirementInput{
+		Title: "含图需求", Body: "| 图一 | 图二 |\n| --- | --- |\n| " + ref + " | " + ref + " |",
+		SourceURL: "https://example.test/doc", DingTalkURL: "https://example.test/task", DueDate: "2026-12-15T13:42",
+		Images: []domain.RequirementImage{{ID: id, DataURL: png}, {ID: "unused", DataURL: png}},
+	}
+	got, err := validateRequirement(input)
+	if err != nil || got.Body != input.Body || got.DueDate != input.DueDate ||
+		len(got.Images) != 1 || got.Images[0] != input.Images[0] {
+		t.Fatalf("unexpected requirement content: %+v, %v", got, err)
+	}
+	input.Images[0].DataURL = ""
+	if _, err := validateRequirement(input); err == nil {
+		t.Fatal("expected missing referenced image to be rejected")
+	}
+}

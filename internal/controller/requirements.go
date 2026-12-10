@@ -11,7 +11,7 @@ import (
 	"workflow-automation/internal/service"
 )
 
-const requirementBodyLimit = 512 << 10
+const requirementBodyLimit = 15 << 20
 
 func requirementID(w http.ResponseWriter, r *http.Request) (string, bool) {
 	id := r.URL.Query().Get("requirementId")
@@ -97,8 +97,6 @@ func writeRequirementError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "validation_error", err.Error())
 	case errors.Is(err, domain.ErrRequirementNotFound):
 		writeError(w, http.StatusNotFound, "requirement_not_found", err.Error())
-	case errors.Is(err, domain.ErrRequirementReadOnly):
-		writeError(w, http.StatusConflict, "requirement_read_only", err.Error())
 	default:
 		log.Printf("requirement request failed: %v", err)
 		writeError(w, http.StatusServiceUnavailable, "mysql_unavailable", "暂时无法访问需求数据，请重试")

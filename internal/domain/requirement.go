@@ -5,21 +5,28 @@ import (
 	"time"
 )
 
-var (
-	ErrRequirementNotFound = errors.New("需求不存在")
-	ErrRequirementReadOnly = errors.New("需求已转开发，无法编辑或删除")
-)
+var ErrRequirementNotFound = errors.New("需求不存在")
 
 type RequirementConverted struct{ TaskID string }
 
 func (*RequirementConverted) Error() string { return "该需求已关联开发任务" }
 
+const RequirementDeadlineLayout = "2006-01-02T15:04"
+
+type RequirementImage struct {
+	ID      string `json:"id"`
+	DataURL string `json:"dataUrl"`
+	Width   int    `json:"width,omitempty"`
+}
+
 type RequirementInput struct {
-	Title     string `json:"title"`
-	Body      string `json:"body"`
-	SourceURL string `json:"sourceUrl"`
-	Priority  string `json:"priority"`
-	DueDate   string `json:"dueDate"`
+	Title       string             `json:"title"`
+	Body        string             `json:"body"`
+	SourceURL   string             `json:"sourceUrl"`
+	DingTalkURL string             `json:"dingTalkUrl"`
+	Images      []RequirementImage `json:"images,omitempty"`
+	Priority    string             `json:"priority"`
+	DueDate     string             `json:"dueDate"`
 }
 
 type Requirement struct {

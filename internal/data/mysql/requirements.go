@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -15,6 +16,8 @@ const requirementTable = "workflow_requirements"
 
 type requirementRow struct {
 	ID, Title, Body, SourceURL, Priority string
+	DingTalkURL                          string
+	ImagesJSON                           string
 	DueDate                              *time.Time
 	TaskID, TaskPhase, TaskStatus        *string
 	TaskArchived                         bool
@@ -26,11 +29,14 @@ func (row requirementRow) requirement() domain.Requirement {
 		ID: row.ID, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		TaskArchived: row.TaskArchived,
 		RequirementInput: domain.RequirementInput{
-			Title: row.Title, Body: row.Body, SourceURL: row.SourceURL, Priority: row.Priority,
+			Title: row.Title, Body: row.Body, SourceURL: row.SourceURL, DingTalkURL: row.DingTalkURL, Priority: row.Priority,
 		},
 	}
 	if row.DueDate != nil {
-		item.DueDate = row.DueDate.Format(time.DateOnly)
+		item.DueDate = row.DueDate.Format(domain.RequirementDeadlineLayout)
+	}
+	if row.ImagesJSON != "" {
+		_ = json.Unmarshal([]byte(row.ImagesJSON), &item.Images)
 	}
 	if row.TaskID != nil {
 		item.TaskID = *row.TaskID
@@ -79,7 +85,7 @@ func (s *Store) ListRequirements(ctx context.Context, filter domain.RequirementF
 	page.Page = min(max(filter.Page, 1), max(lastPage, 1))
 	// The list displays titles and metadata. Full text is read by the detail endpoint.
 	var rows []requirementRow
-	err := requirementQuery(query).Select("r.id, r.title, r.source_url, r.priority, r.due_date, r.task_id, r.created_at, r.updated_at, t.phase AS task_phase, t.status AS task_status, t.archived_at IS NOT NULL AS task_archived").
+	err := requirementQuery(query).Select("r.id, r.title, r.source_url, r.ding_talk_url, r.priority, r.due_date, r.task_id, r.created_at, r.updated_at, t.phase AS task_phase, t.status AS task_status, t.archived_at IS NOT NULL AS task_archived").
 		Order("CASE r.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, r.created_at DESC, r.id DESC").Limit(page.PageSize).Offset((page.Page - 1) * page.PageSize).Find(&rows).Error
 	for _, row := range rows {
 		page.List = append(page.List, row.requirement())
@@ -99,10 +105,20 @@ func (s *Store) GetRequirement(ctx context.Context, id string) (domain.Requireme
 func requirementFields(input domain.RequirementInput) map[string]any {
 	var dueDate any
 	if input.DueDate != "" {
-		dueDate = input.DueDate
+		value := input.DueDate
+		if len(value) == len(time.DateOnly) {
+			value += "T00:00"
+		}
+		dueDate = strings.Replace(value, "T", " ", 1) + ":00"
+	}
+	var imagesJSON any
+	if len(input.Images) > 0 {
+		encoded, _ := json.Marshal(input.Images)
+		imagesJSON = string(encoded)
 	}
 	return map[string]any{
 		"title": input.Title, "body": input.Body, "source_url": input.SourceURL,
+		"ding_talk_url": input.DingTalkURL, "images_json": imagesJSON,
 		"priority": input.Priority, "due_date": dueDate, "updated_at": time.Now().UTC(),
 	}
 }
@@ -114,33 +130,18 @@ func (s *Store) CreateRequirement(ctx context.Context, item domain.Requirement) 
 }
 
 func (s *Store) UpdateRequirement(ctx context.Context, id string, input domain.RequirementInput) error {
-	result := s.db.WithContext(ctx).Table(requirementTable).Where("id = ? AND task_id IS NULL", id).
+	result := s.db.WithContext(ctx).Table(requirementTable).Where("id = ?", id).
 		Updates(requirementFields(input))
 	if result.Error != nil || result.RowsAffected != 0 {
 		return result.Error
 	}
-	return s.checkRequirementWritable(ctx, id)
+	_, err := s.GetRequirement(ctx, id)
+	return err
 }
 
-// DeleteRequirement is idempotent for a missing requirement. Converted requirements are read-only.
+// DeleteRequirement removes the requirement and leaves its linked task available.
 func (s *Store) DeleteRequirement(ctx context.Context, id string) error {
-	result := s.db.WithContext(ctx).Exec("DELETE FROM "+requirementTable+" WHERE id = ? AND task_id IS NULL", id)
-	if result.Error != nil || result.RowsAffected != 0 {
-		return result.Error
-	}
-	err := s.checkRequirementWritable(ctx, id)
-	if errors.Is(err, domain.ErrRequirementNotFound) {
-		return nil
-	}
-	return err
-}
-
-func (s *Store) checkRequirementWritable(ctx context.Context, id string) error {
-	item, err := s.GetRequirement(ctx, id)
-	if err == nil && item.TaskID != "" {
-		return domain.ErrRequirementReadOnly
-	}
-	return err
+	return s.db.WithContext(ctx).Exec("DELETE FROM "+requirementTable+" WHERE id = ?", id).Error
 }
 
 func (s *Store) CreateTaskForRequirement(ctx context.Context, id string, task domain.Task) error {

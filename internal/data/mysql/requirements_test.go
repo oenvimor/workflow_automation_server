@@ -101,15 +101,18 @@ func TestRequirementConversionTransaction(t *testing.T) {
 	if err := db.Model(&taskRecord{}).Where("id IN ?", []string{first.ID, second.ID}).Count(&count).Error; err != nil || count != 1 {
 		t.Fatalf("expected one persisted task, got %d: %v", count, err)
 	}
-	if err := store.UpdateRequirement(ctx, item.ID, domain.RequirementInput{Title: "不能编辑", Body: item.Body}); !errors.Is(err, domain.ErrRequirementReadOnly) {
-		t.Fatalf("expected converted requirement update to be rejected, got %v", err)
-	}
-	if err := store.DeleteRequirement(ctx, item.ID); !errors.Is(err, domain.ErrRequirementReadOnly) {
-		t.Fatalf("expected converted requirement delete to be rejected, got %v", err)
+	if err := store.UpdateRequirement(ctx, item.ID, domain.RequirementInput{Title: "补充已转开发需求", Body: item.Body}); err != nil {
+		t.Fatalf("update converted requirement: %v", err)
 	}
 	saved, err = store.GetRequirement(ctx, item.ID)
-	if err != nil || saved.TaskID != existingTask || saved.Title != item.Title {
-		t.Fatalf("expected the converted requirement to remain intact: %+v, %v", saved, err)
+	if err != nil || saved.TaskID != existingTask || saved.Title != "补充已转开发需求" {
+		t.Fatalf("expected the requirement change to preserve its linked task: %+v, %v", saved, err)
+	}
+	if err := store.DeleteRequirement(ctx, item.ID); err != nil {
+		t.Fatalf("delete converted requirement: %v", err)
+	}
+	if _, err := store.GetRequirement(ctx, item.ID); !errors.Is(err, domain.ErrRequirementNotFound) {
+		t.Fatalf("expected the converted requirement to be gone, got %v", err)
 	}
 	if task, err := store.GetTask(ctx, existingTask); err != nil || task.ID != existingTask {
 		t.Fatalf("expected the linked task to remain, got %s: %v", task.ID, err)
