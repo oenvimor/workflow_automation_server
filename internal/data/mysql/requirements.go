@@ -56,6 +56,19 @@ func requirementQuery(db *gorm.DB) *gorm.DB {
 		Joins("LEFT JOIN workflow_tasks AS t ON t.id = CONVERT(r.task_id USING ascii)")
 }
 
+func (s *Store) ListRequirementSummaries(ctx context.Context) ([]domain.Requirement, error) {
+	var rows []requirementRow
+	if err := s.db.WithContext(ctx).Table(requirementTable).
+		Select("id, title, task_id, due_date, created_at, updated_at").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	items := make([]domain.Requirement, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, row.requirement())
+	}
+	return items, nil
+}
+
 func (s *Store) ListRequirements(ctx context.Context, filter domain.RequirementFilter) (domain.RequirementPage, error) {
 	query := s.db.WithContext(ctx).Table(requirementTable + " AS r")
 	switch filter.Status {

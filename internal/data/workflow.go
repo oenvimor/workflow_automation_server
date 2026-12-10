@@ -11,11 +11,13 @@ type WorkflowStore interface {
 	Ping(context.Context) error
 	CreateTask(context.Context, domain.Task) error
 	CreateTaskForRequirement(context.Context, string, domain.Task) error
+	ListRequirementSummaries(context.Context) ([]domain.Requirement, error)
 	ListRequirements(context.Context, domain.RequirementFilter) (domain.RequirementPage, error)
 	GetRequirement(context.Context, string) (domain.Requirement, error)
 	CreateRequirement(context.Context, domain.Requirement) error
 	UpdateRequirement(context.Context, string, domain.RequirementInput) error
 	DeleteRequirement(context.Context, string) error
+	ListTaskSummaries(context.Context) ([]domain.Task, error)
 	ListTasks(context.Context) ([]domain.Task, error)
 	GetTask(context.Context, string) (domain.Task, error)
 	SetSession(context.Context, string, string) error

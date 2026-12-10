@@ -58,6 +58,14 @@ func (c *Workflow) Status(w http.ResponseWriter, r *http.Request) {
 	v, _ := c.service.Status(r.Context())
 	writeJSON(w, 200, v)
 }
+func (c *Workflow) DashboardSummary(w http.ResponseWriter, r *http.Request) {
+	summary, err := c.service.DashboardSummary(r.Context())
+	if err != nil {
+		writeError(w, 503, "dashboard_unavailable", "暂时无法读取仪表盘数据")
+		return
+	}
+	writeJSON(w, 200, summary)
+}
 func (c *Workflow) ListTasks(w http.ResponseWriter, r *http.Request) {
 	v, err := c.service.List(r.Context())
 	if err != nil {

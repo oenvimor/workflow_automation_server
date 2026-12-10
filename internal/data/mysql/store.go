@@ -305,6 +305,19 @@ func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
 	return tasks, nil
 }
 
+func (s *Store) ListTaskSummaries(ctx context.Context) ([]domain.Task, error) {
+	var records []taskRecord
+	if err := s.db.WithContext(ctx).
+		Select("id, title, phase, status, codex_thread_id, archived_at, created_at, updated_at").Find(&records).Error; err != nil {
+		return nil, err
+	}
+	tasks := make([]domain.Task, 0, len(records))
+	for _, record := range records {
+		tasks = append(tasks, taskRecordToDomain(record))
+	}
+	return tasks, nil
+}
+
 func (s *Store) GetTask(ctx context.Context, id string) (domain.Task, error) {
 	var record taskRecord
 	if err := s.db.WithContext(ctx).First(&record, "id = ?", id).Error; err != nil {
