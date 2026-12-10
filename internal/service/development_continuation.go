@@ -26,6 +26,7 @@ func developmentPrompt(task domain.Task, message string) string {
 		plan = "No approved plan is stored in the workbench. Recover the approved scope from this session."
 	}
 	var state strings.Builder
+	state.WriteString(splitScope(task))
 	fmt.Fprintf(&state, "\nTask context (verify against the working tree):\nRequirement: %s\nApproved plan:\n%s", task.Description, plan)
 	if repair, ok := task.Result["deploymentRepairInstructions"].(string); ok && repair != "" {
 		fmt.Fprintf(&state, "\nCurrent development scope is limited to repairing the failed deployment. Follow the user's approved repair instructions:\n%s\n", repair)

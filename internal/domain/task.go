@@ -80,6 +80,7 @@ type RiskDecision struct {
 }
 
 type ApprovalAction struct {
+	SplitIndex         *int           `json:"splitIndex,omitempty"`
 	SQLMigrationDigest string         `json:"sqlMigrationDigest,omitempty"`
 	ExpectedPhase      string         `json:"expectedPhase,omitempty"`
 	DeploymentArgs     *[]string      `json:"deploymentArgs,omitempty"`

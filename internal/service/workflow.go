@@ -144,7 +144,7 @@ func (w *Workflow) Status(ctx context.Context) (domain.SystemStatus, error) {
 	}, nil
 }
 
-func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementationApproach, requirementID string, options codex.TurnOptions) (domain.Task, error) {
+func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementationApproach, requirementID string, options codex.TurnOptions, splitMode bool) (domain.Task, error) {
 	if requirementID != "" {
 		item, err := w.repo.GetRequirement(ctx, requirementID)
 		switch {
@@ -160,9 +160,9 @@ func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementa
 	path = strings.TrimSpace(path)
 	requirement = strings.TrimSpace(requirement)
 	implementationApproach = strings.TrimSpace(implementationApproach)
-	if path == "" || requirement == "" || implementationApproach == "" {
+	if path == "" || requirement == "" {
 		log.Printf("task create: stage=validate failed reason=required_input_missing")
-		return domain.Task{}, errors.New("仓库路径、需求和期望实现方式均为必填项")
+		return domain.Task{}, errors.New("仓库路径和需求均为必填项")
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -182,6 +182,9 @@ func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementa
 	}
 	now := time.Now().UTC()
 	result := map[string]any{"summary": "", "apiChange": false, "approvedPlan": "", "changes": []any{}, "checks": []any{}, "risks": []any{}, "releaseSteps": initialReleaseSteps(), "report": nil}
+	if splitMode {
+		result[splitKey] = splitWorkflow{State: "planning", Items: []splitItem{}}
+	}
 	if len(options.ImagePaths) > 0 {
 		names := make([]string, 0, len(options.ImagePaths))
 		for _, path := range options.ImagePaths {
@@ -247,7 +250,7 @@ func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementa
 			log.Printf("task create: task_id=%s stage=persist_codex_thread complete", task.ID)
 			log.Printf("task create: task_id=%s stage=send_initial_prompt started thread_id=%s", task.ID, thread)
 			w.conversationStreams.markPlanTurn(task.ID)
-			if err = codex.SendWithOptions(thread, workflowPrompt("plan", initialPlanContext(requirement, implementationApproach)), w.callbacks(task.ID), options); err != nil {
+			if err = codex.SendWithOptions(thread, taskPlanPrompt(task, initialPlanContext(requirement, implementationApproach)), w.callbacks(task.ID), options); err != nil {
 				w.conversationStreams.clearPlanTurn(task.ID)
 				log.Printf("task create: task_id=%s stage=send_initial_prompt failed err=%v", task.ID, err)
 				if updateErr := w.repo.SetStatus(ctx, task.ID, "codex_error"); updateErr != nil {
@@ -312,7 +315,11 @@ func generateTaskTitle(ctx context.Context, path, requirement, approach string) 
 }
 
 func initialPlanContext(requirement, approach string) string {
-	return "需求：\n" + requirement + "\n\n用户期望的实现方式：\n" + approach
+	message := "需求：\n" + requirement
+	if approach = strings.TrimSpace(approach); approach != "" {
+		message += "\n\n用户期望的实现方式：\n" + approach
+	}
+	return message
 }
 
 func initialReleaseSteps() []map[string]any {
@@ -562,6 +569,9 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 		}
 	}
 	prompt := workflowPrompt(phase, message)
+	if phase == "plan" {
+		prompt = taskPlanPrompt(task, message)
+	}
 	var snapshot string
 	if phase == "development" {
 		prompt = developmentPrompt(task, message)
@@ -595,6 +605,12 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 	}
 	if task.Status == "archived" || task.ArchivedAt != nil {
 		return errors.New("任务已归档，请先恢复后再审批")
+	}
+	if action.Action == "start_split_release" {
+		return w.confirmSplitRelease(ctx, id)
+	}
+	if taskSplit(task).State == "ready_to_release" {
+		return errors.New("请使用统一发布确认入口")
 	}
 	if action.Action == "confirm_sql_migration" {
 		return w.confirmSQLMigration(ctx, id, action.SQLMigrationDigest, options)
@@ -661,7 +677,10 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			if task.Approval == nil || task.Approval.ID != approval.ID || task.ArchivedAt != nil || codex.IsActive(task.CodexThreadID) {
 				return errors.New("待确认方案已变化，请刷新任务后再继续")
 			}
-			branch, err := w.prepareDevelopmentBranch(ctx, task, approval.Reason)
+			if draftingSplit(task) {
+				return w.approveSplitPlan(ctx, task, approval, action, options, run)
+			}
+			branch, err := w.prepareSplitBranch(ctx, task, approval.Reason)
 			if err != nil {
 				return err
 			}
@@ -698,7 +717,7 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			}
 			w.conversationStreams.publish(id, ConversationUpdate{Type: "task_updated"})
 			w.conversationStreams.markPlanTurn(id)
-			prompt := workflowPrompt("plan", "请根据以下审核意见调整方案：\n"+action.Comment+"\n\n调整完成后请输出完整新版方案，并在末尾发出 plan_ready 事件以重新提交审核。")
+			prompt := taskPlanPrompt(task, "请根据以下审核意见调整方案：\n"+action.Comment+"\n\n调整完成后请输出完整新版方案，并在末尾发出 plan_ready 事件以重新提交审核。")
 			if err = codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options); err != nil {
 				w.conversationStreams.clearPlanTurn(id)
 				_ = w.repo.SetStatus(ctx, id, "codex_error")
@@ -745,6 +764,9 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 		if task.Status == "running" || codex.IsActive(task.CodexThreadID) {
 			return errors.New("请等待当前 Codex 回合结束后再处理风险")
 		}
+		if split := taskSplit(task); split.State == "executing" && (action.SplitIndex == nil || *action.SplitIndex != split.Current) {
+			return errors.New("当前子需求已变化，请刷新后再处理风险")
+		}
 		result := copyMap(task.Result)
 		risks := risksFrom(result)
 		switch action.Action {
@@ -760,7 +782,7 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			if err := w.repo.SetPhaseAndResult(ctx, id, "development", "running", result); err != nil {
 				return err
 			}
-			prompt := workflowPrompt("fix", "本轮风险整改意见：\n"+strings.Join(fixes, "\n\n"))
+			prompt := workflowPrompt("fix", splitScope(task)+"本轮风险整改意见：\n"+strings.Join(fixes, "\n\n"))
 			if err := codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options); err != nil {
 				return errors.Join(err, w.repo.SetPhaseAndResult(context.WithoutCancel(ctx), id, "risk_review", task.Status, task.Result))
 			}
@@ -798,7 +820,7 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 				if err = w.repo.SetPhase(ctx, id, "development", "running"); err != nil {
 					return err
 				}
-				return codex.Send(task.CodexThreadID, workflowPrompt("fix", fmt.Sprintf("风险 %s：%s\n位置：%s\n影响：%s\n整改要求：%s", action.RiskID, riskTitle(risks, action.RiskID), riskLocation(risks, action.RiskID), riskImpact(risks, action.RiskID), action.Comment)), w.callbacks(id))
+				return codex.Send(task.CodexThreadID, workflowPrompt("fix", splitScope(task)+fmt.Sprintf("风险 %s：%s\n位置：%s\n影响：%s\n整改要求：%s", action.RiskID, riskTitle(risks, action.RiskID), riskLocation(risks, action.RiskID), riskImpact(risks, action.RiskID), action.Comment)), w.callbacks(id))
 			}
 			return nil
 		case "confirm":
@@ -817,6 +839,9 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 				if risk.Status != "accepted" && risk.Status != "fixed" {
 					return errors.New("仍有未接受或未完成整改的风险项")
 				}
+			}
+			if _, split := task.Result[splitKey]; split {
+				return w.completeSplitItem(ctx, task, result, action.SplitIndex, options, run)
 			}
 			return w.beginRelease(ctx, task, result)
 		default:
@@ -1246,7 +1271,7 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 		if task.Phase == "plan" || task.Phase == "dev_review" || task.Phase == "risk_review" {
 			if task.Phase == "plan" && w.conversationStreams.beginPlanContinuation(taskID) {
 				prompt := "请完成 Plan 讨论并给出方案。优先使用用户已提供的信息和合理、明确标注的假设，不要继续泛泛分析、只复述当前进度或承诺稍后调查；必要的仓库检查请现在完成。通常此时应在可见回复中写出完整开发方案（现状与依据、推荐设计、实施步骤、取舍和风险），并以 plan_ready 事件结束。只有缺少会改变方案的关键事实且无法安全作出假设时，才使用原生 request_user_input 提出具体问题。"
-				if sendErr := codex.Send(task.CodexThreadID, workflowPrompt("plan", prompt), w.callbacks(taskID)); sendErr != nil {
+				if sendErr := codex.Send(task.CodexThreadID, taskPlanPrompt(task, prompt), w.callbacks(taskID)); sendErr != nil {
 					w.conversationStreams.clearPlanTurn(taskID)
 					_ = w.repo.SetStatus(ctx, taskID, "codex_error")
 					_ = w.repo.AppendEvent(ctx, taskID, "error", "Codex 收到回答后未能继续完成方案："+sendErr.Error())
@@ -1290,7 +1315,7 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			}
 			if w.conversationStreams.beginPlanContinuation(taskID) {
 				prompt := "请继续当前 Plan 分析。仓库检查或代码阅读可能尚未完成；先完成必要调查并整理结论，不要因为已输出状态标记就结束。调查完成后，在普通可见回复中写出完整方案，包括现状与依据、推荐设计、实施步骤、取舍和风险，最后再输出 plan_ready 事件。"
-				if err = codex.Send(task.CodexThreadID, workflowPrompt("plan", prompt), w.callbacks(taskID)); err != nil {
+				if err = codex.Send(task.CodexThreadID, taskPlanPrompt(task, prompt), w.callbacks(taskID)); err != nil {
 					w.conversationStreams.clearPlanTurn(taskID)
 					_ = w.repo.SetStatus(ctx, taskID, "codex_error")
 					_ = w.repo.AppendEvent(ctx, taskID, "error", "Codex 未能继续完成方案分析："+err.Error())
@@ -1303,6 +1328,13 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			return
 		}
 		w.conversationStreams.clearPlanTurn(taskID)
+		if draftingSplit(task) {
+			if _, err := validateSplitProposal(event); err != nil {
+				_ = w.repo.SetStatus(ctx, taskID, "waiting_user")
+				_ = w.repo.AppendEvent(ctx, taskID, "error", err.Error())
+				return
+			}
+		}
 		if err = w.savePlanForReview(ctx, task, event, planText); err != nil {
 			_ = w.repo.AppendEvent(ctx, taskID, "error", "创建方案审批记录失败："+err.Error())
 			w.persistenceFailure(ctx, taskID)
@@ -1473,6 +1505,13 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 
 func (w *Workflow) savePlanForReview(ctx context.Context, task domain.Task, event workflowEvent, plan string) error {
 	result := copyMap(task.Result)
+	if draftingSplit(task) {
+		items, err := validateSplitProposal(event)
+		if err != nil {
+			return err
+		}
+		result[splitKey] = splitWorkflow{State: "review", Items: items, Repositories: event.Repositories, GlobalAnalysis: strings.TrimSpace(event.GlobalAnalysis)}
+	}
 	delete(result, "planOutputRetry")
 	delete(result, "pendingPlanRevision")
 	result["summary"] = plan
@@ -1494,6 +1533,14 @@ func (w *Workflow) savePlanForReview(ctx context.Context, task domain.Task, even
 }
 
 func (w *Workflow) beginRelease(ctx context.Context, task domain.Task, result map[string]any) error {
+	if err := validateSplitRelease(result); err != nil {
+		return err
+	}
+	for _, item := range releaseValue[splitWorkflow](result[splitKey]).Items {
+		if err := verifySQLMigration(task.RepositoryPath, item.Review); err != nil {
+			return fmt.Errorf("子需求 %s 的 SQL 迁移校验失败：%w", item.Title, err)
+		}
+	}
 	if err := verifySQLMigration(task.RepositoryPath, result); err != nil {
 		return err
 	}
@@ -1544,7 +1591,7 @@ func (w *Workflow) startApifoxRelease(ctx context.Context, task domain.Task, res
 	steps[0]["activity"] = "等待 Apifox CLI 执行"
 	result["releaseSteps"] = steps
 	result["releaseStatus"] = "running"
-	if err := w.repo.SetPhaseAndResult(ctx, task.ID, "release", "running", result); err != nil {
+	if err := w.persistReleaseStart(ctx, task, result); err != nil {
 		return err
 	}
 	task.Result = result
@@ -1564,9 +1611,12 @@ func (w *Workflow) startApifoxRelease(ctx context.Context, task domain.Task, res
 
 func (w *Workflow) beginGitRelease(ctx context.Context, task domain.Task, result map[string]any) error {
 	steps := releaseStepsFrom(result["releaseSteps"])
+	if taskSplit(task).State == "ready_to_release" && len(steps) > 1 {
+		steps[1]["executionRequested"] = true
+	}
 	result["releaseSteps"] = steps
 	result["releaseStatus"] = "running"
-	if err := w.repo.SetPhaseAndResult(ctx, task.ID, "release", "running", result); err != nil {
+	if err := w.persistReleaseStart(ctx, task, result); err != nil {
 		return err
 	}
 	go w.executeConfiguredRelease(task.ID)

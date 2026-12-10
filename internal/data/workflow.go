@@ -23,6 +23,7 @@ type WorkflowStore interface {
 	SetSession(context.Context, string, string) error
 	SetStatus(context.Context, string, string) error
 	SetPhase(context.Context, string, string, string) error
+	TransitionSplitTask(context.Context, domain.Task, string, string, map[string]any) error
 	SetPhaseAndResult(context.Context, string, string, string, map[string]any) error
 	SetArchived(context.Context, string, bool, string) error
 	MoveArchivedTask(context.Context, string, string) error

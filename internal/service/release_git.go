@@ -62,18 +62,21 @@ func (w *Workflow) releaseRepositories(ctx context.Context, task domain.Task) ([
 	if err != nil {
 		return nil, err
 	}
-	var repositories []releaseRepository
-	for _, name := range []string{"talkin_buddy", "talkingo"} {
-		if _, err := w.resolveGitRepository(ctx, task.ID, name); err == nil {
-			repositories = append(repositories, releaseRepository{Path: name, StageAll: true})
+	split := taskSplit(task)
+	if split.State == "" {
+		var repositories []releaseRepository
+		for _, name := range []string{"talkin_buddy", "talkingo"} {
+			if _, err := w.resolveGitRepository(ctx, task.ID, name); err == nil {
+				repositories = append(repositories, releaseRepository{Path: name, StageAll: true})
+			}
 		}
-	}
-	if len(repositories) > 0 {
-		return repositories, nil
-	}
-	if filepath.Base(base) == "talkin_buddy" || filepath.Base(base) == "talkingo" {
-		if root, err := repositoryRoot(ctx, base); err == nil && root == base {
-			return []releaseRepository{{Path: ".", StageAll: true}}, nil
+		if len(repositories) > 0 {
+			return repositories, nil
+		}
+		if filepath.Base(base) == "talkin_buddy" || filepath.Base(base) == "talkingo" {
+			if root, err := repositoryRoot(ctx, base); err == nil && root == base {
+				return []releaseRepository{{Path: ".", StageAll: true}}, nil
+			}
 		}
 	}
 	targets := make(map[string]map[string]bool)
@@ -110,6 +113,9 @@ func (w *Workflow) releaseRepositories(ctx context.Context, task domain.Task) ([
 		selector, _ := filepath.Rel(base, root)
 		if !withinDirectory(base, root) {
 			selector = "."
+		}
+		if split.State != "" && !slices.Contains(split.Repositories, selector) {
+			return nil, fmt.Errorf("发布文件包含拆分清单外的仓库：%s", selector)
 		}
 		repo := releaseRepository{Path: selector}
 		for path := range paths {

@@ -29,6 +29,9 @@ func (w *Workflow) controlPhase(ctx context.Context, id string, action domain.Ap
 		return w.retryPhase(ctx, task, options, run)
 	}
 
+	if split := taskSplit(task); split.State != "" && split.State != "releasing" {
+		return errors.New("需求拆分模式须完成当前子需求的开发和审核，不能跳过阶段")
+	}
 	result := copyMap(task.Result)
 	skipped := releaseValue[[]string](result["skippedPhases"])
 	phase := task.Phase
@@ -147,7 +150,10 @@ func (w *Workflow) startCodexPhase(ctx context.Context, task domain.Task, option
 			request = "请根据以下审核意见调整方案：\n" + revision + "\n\n" + request
 		}
 	}
-	prompt := workflowPrompt(phase, request)
+	prompt := workflowPrompt(phase, splitScope(task)+request)
+	if phase == "plan" {
+		prompt = taskPlanPrompt(task, request)
+	}
 	snapshot := ""
 	autoContinue := phase == "development"
 	if autoContinue {
@@ -160,7 +166,7 @@ func (w *Workflow) startCodexPhase(ctx context.Context, task domain.Task, option
 			}
 		}
 		if len(fixes) != 0 {
-			prompt = workflowPrompt("fix", "重试本轮风险整改：\n"+strings.Join(fixes, "\n\n"))
+			prompt = workflowPrompt("fix", splitScope(task)+"重试本轮风险整改：\n"+strings.Join(fixes, "\n\n"))
 			autoContinue = false
 		} else {
 			snapshot = w.developmentSnapshot(task.ID)

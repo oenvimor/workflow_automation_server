@@ -81,6 +81,7 @@ func (c *Workflow) CreateTask(w http.ResponseWriter, r *http.Request) {
 		Requirement            string   `json:"requirement"`
 		ImplementationApproach string   `json:"implementationApproach"`
 		RequirementID          string   `json:"requirementId"`
+		SplitMode              bool     `json:"splitMode"`
 		Images                 []string `json:"images"`
 	}
 	if !decodeLimited(w, r, &req, messageBodyLimit) {
@@ -102,7 +103,7 @@ func (c *Workflow) CreateTask(w http.ResponseWriter, r *http.Request) {
 		}
 		options.ImagePaths = paths
 	}
-	t, err := c.service.Create(r.Context(), id, req.RepositoryPath, req.Requirement, req.ImplementationApproach, req.RequirementID, options)
+	t, err := c.service.Create(r.Context(), id, req.RepositoryPath, req.Requirement, req.ImplementationApproach, req.RequirementID, options, req.SplitMode)
 	if err != nil {
 		if t.ID == "" {
 			removeMessageImages(options.ImagePaths)

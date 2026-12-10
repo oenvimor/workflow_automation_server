@@ -101,6 +101,22 @@ func (s *Store) SetPhaseAndResult(ctx context.Context, id, phase, status string,
 	return s.updateTaskState(ctx, id, phase, status, result)
 }
 
+// TransitionSplitTask saves the review and next phase together, rejecting concurrent changes.
+func (s *Store) TransitionSplitTask(ctx context.Context, expected domain.Task, phase, status string, result map[string]any) error {
+	update := s.db.WithContext(ctx).Model(&taskRecord{}).
+		Where("id = ? AND phase = ? AND status = ? AND updated_at = ? AND archived_at IS NULL",
+			expected.ID, expected.Phase, expected.Status, expected.UpdatedAt).
+		Select("phase", "status", "result_json", "updated_at").
+		Updates(taskRecord{Phase: phase, Status: status, Result: result, UpdatedAt: time.Now().UTC()})
+	if update.Error != nil {
+		return update.Error
+	}
+	if update.RowsAffected != 1 {
+		return errors.New("拆分任务已被更新，请刷新后重试")
+	}
+	return nil
+}
+
 // updateTaskState keeps archived tasks visibly archived while tracking their underlying workflow status.
 func (s *Store) updateTaskState(ctx context.Context, id, phase, status string, result map[string]any) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

@@ -18,6 +18,27 @@ import (
 
 var developmentBranchName = regexp.MustCompile(`^(feat|fix)-[a-z][a-z0-9]*(?:-[a-z][a-z0-9]*)?$`)
 
+func developmentBranchContext(task domain.Task, planSummary string) string {
+	context := initialPlanContext(task.Description, task.ImplementationApproach)
+	split := taskSplit(task)
+	if split.State != "executing" {
+		return context + "\n已审核方案：\n" + planSummary + "\n" + fmt.Sprint(task.Result["summary"])
+	}
+	plan, _ := task.Result["splitPlan"].(string)
+	var overall strings.Builder
+	overall.WriteString(context)
+	overall.WriteString("\n此分支用于整条拆分任务。根据总需求和全局方案命名，名称应概括整体交付。")
+	if strings.TrimSpace(plan) != "" {
+		overall.WriteString("\n已审核的全局方案：\n")
+		overall.WriteString(plan)
+	}
+	overall.WriteString("\n已审核的子需求清单：\n")
+	for _, item := range split.Items {
+		fmt.Fprintf(&overall, "- %s：%s\n", item.Title, item.Scope)
+	}
+	return overall.String()
+}
+
 func (w *Workflow) prepareDevelopmentBranch(ctx context.Context, task domain.Task, planSummary string) (string, error) {
 	repositories, err := w.GitRepositories(ctx, task.ID)
 	if err != nil {
@@ -57,8 +78,7 @@ func (w *Workflow) prepareDevelopmentBranch(ctx context.Context, task domain.Tas
 	} else {
 		prompt += "只输出一个英文小写分支名，例如 feat-room 或 fix-report-count。"
 	}
-	prompt += "\n\n" + initialPlanContext(task.Description, task.ImplementationApproach) + "\n已审核方案：\n" + planSummary +
-		"\n" + fmt.Sprint(task.Result["summary"]) + "\n历史分支：\n" + history.String()
+	prompt += "\n\n" + developmentBranchContext(task, planSummary) + "\n历史分支：\n" + history.String()
 	output, err := runReadOnlyCodex(modelCtx, dir, prompt)
 	cancel()
 	if err != nil {
