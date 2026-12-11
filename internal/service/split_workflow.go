@@ -128,37 +128,50 @@ func validateSplitProposal(event workflowEvent) ([]splitItem, error) {
 	return items, nil
 }
 
-func (w *Workflow) prepareSplitBranch(ctx context.Context, task domain.Task, planSummary string) (string, error) {
+func (w *Workflow) prepareSplitBranch(ctx context.Context, task domain.Task, planSummary string) (map[string]string, error) {
 	split := taskSplit(task)
 	if split.State != "executing" {
 		return w.prepareDevelopmentBranch(ctx, task, planSummary)
 	}
 	repos, err := w.GitRepositories(ctx, task.ID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	allowed := split.Repositories
 	if len(allowed) == 0 && len(repos.List) == 1 {
 		allowed = []string{repos.List[0].Path}
 	}
 	if len(allowed) == 0 {
-		return "", errors.New("拆分清单需要列出本次会修改的 Git 仓库")
+		return nil, errors.New("拆分清单需要列出本次会修改的 Git 仓库")
 	}
 	for _, selected := range releaseValue[[]string](task.Result["planRepositories"]) {
 		if !slices.Contains(allowed, selected) {
-			return "", fmt.Errorf("子需求方案中的仓库 %s 不在已批准的拆分范围内", selected)
+			return nil, fmt.Errorf("子需求方案中的仓库 %s 不在已批准的拆分范围内", selected)
 		}
 	}
-	if branch, _ := task.Result["developmentBranch"].(string); branch != "" {
-		return branch, verifySplitBranch(ctx, repos, allowed, branch)
+	if branches := splitDevelopmentBranches(task, allowed); len(branches) > 0 {
+		return branches, verifySplitBranches(ctx, repos, allowed, branches)
 	}
 	task.Result = copyMap(task.Result)
 	task.Result["planRepositories"] = allowed
 	return w.prepareDevelopmentBranch(ctx, task, planSummary)
 }
 
-func verifySplitBranch(ctx context.Context, repos GitRepositories, allowed []string, branch string) error {
-	if branch == "" {
+func splitDevelopmentBranches(task domain.Task, allowed []string) map[string]string {
+	if branches := releaseValue[map[string]string](task.Result["developmentBranches"]); len(branches) > 0 {
+		return branches
+	}
+	branches := make(map[string]string, len(allowed))
+	if branch, _ := task.Result["developmentBranch"].(string); branch != "" {
+		for _, path := range allowed {
+			branches[path] = branch
+		}
+	}
+	return branches
+}
+
+func verifySplitBranches(ctx context.Context, repos GitRepositories, allowed []string, branches map[string]string) error {
+	if len(branches) == 0 {
 		return errors.New("拆分任务缺少已批准的开发分支")
 	}
 	checked := 0
@@ -167,8 +180,9 @@ func verifySplitBranch(ctx context.Context, repos GitRepositories, allowed []str
 			continue
 		}
 		checked++
+		branch := branches[repo.Path]
 		current, err := gitReleaseValue(ctx, repo.Root, "branch", "--show-current")
-		if err != nil || current != branch {
+		if err != nil || branch == "" || current != branch {
 			return fmt.Errorf("请将仓库 %s 切回本任务的开发分支 %s 后再确认", repo.Path, branch)
 		}
 	}
@@ -216,7 +230,7 @@ func (w *Workflow) approveSplitPlan(ctx context.Context, task domain.Task, appro
 
 func freshSplitResult(task domain.Task, split splitWorkflow) map[string]any {
 	result := map[string]any{splitKey: split, "apiChange": false, "releaseSteps": initialReleaseSteps()}
-	for _, key := range []string{"developmentBranch", "initialImageNames", "splitPlan"} {
+	for _, key := range []string{"developmentBranch", "developmentBranches", "initialImageNames", "splitPlan"} {
 		if value, ok := task.Result[key]; ok {
 			result[key] = value
 		}
@@ -330,8 +344,7 @@ func (w *Workflow) confirmSplitRelease(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	branch, _ := task.Result["developmentBranch"].(string)
-	if err := verifySplitBranch(ctx, repos, split.Repositories, branch); err != nil {
+	if err := verifySplitBranches(ctx, repos, split.Repositories, splitDevelopmentBranches(task, split.Repositories)); err != nil {
 		return err
 	}
 	split.State = "releasing"

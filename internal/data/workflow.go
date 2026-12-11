@@ -12,6 +12,9 @@ type WorkflowStore interface {
 	CreateTask(context.Context, domain.Task) error
 	CreateTaskForRequirement(context.Context, string, domain.Task) error
 	ListRequirementSummaries(context.Context) ([]domain.Requirement, error)
+	ListIterations(context.Context) ([]domain.Iteration, error)
+	CreateIteration(context.Context, domain.Iteration) error
+	DeleteIteration(context.Context, string) error
 	ListRequirements(context.Context, domain.RequirementFilter) (domain.RequirementPage, error)
 	GetRequirement(context.Context, string) (domain.Requirement, error)
 	CreateRequirement(context.Context, domain.Requirement) error

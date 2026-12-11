@@ -39,18 +39,7 @@ func developmentBranchContext(task domain.Task, planSummary string) string {
 	return overall.String()
 }
 
-func (w *Workflow) prepareDevelopmentBranch(ctx context.Context, task domain.Task, planSummary string) (string, error) {
-	repositories, err := w.GitRepositories(ctx, task.ID)
-	if err != nil {
-		return "", err
-	}
-	if len(repositories.List) == 0 {
-		return "", errors.New("任务目录中没有可用于创建开发分支的 Git 仓库")
-	}
-	selected := releaseValue[[]string](task.Result["planRepositories"])
-	if len(repositories.List) == 1 && len(selected) == 0 {
-		selected = []string{repositories.List[0].Path}
-	}
+func suggestDevelopmentBranch(ctx context.Context, task domain.Task, planSummary string, repositories GitRepositories, selected []string) (string, []string, error) {
 	var history strings.Builder
 	for _, repo := range repositories.List {
 		if len(selected) > 0 && !slices.Contains(selected, repo.Path) {
@@ -59,14 +48,14 @@ func (w *Workflow) prepareDevelopmentBranch(ctx context.Context, task domain.Tas
 		branches, err := git(ctx, repo.Root, "for-each-ref", "--count=25", "--sort=-committerdate",
 			"--format=%(refname:short)", "refs/heads", "refs/remotes")
 		if err != nil {
-			return "", fmt.Errorf("无法读取 %s 的分支历史：%w", repo.Name, err)
+			return "", nil, fmt.Errorf("无法读取 %s 的分支历史：%w", repo.Name, err)
 		}
 		fmt.Fprintf(&history, "%s:\n%s\n", repo.Path, branches)
 	}
 
 	dir, err := os.MkdirTemp("", "workflow-branch-name-")
 	if err != nil {
-		return "", errors.New("无法准备开发分支命名，请重试确认方案")
+		return "", nil, errors.New("无法准备开发分支命名，请重试确认方案")
 	}
 	defer os.Remove(dir)
 	modelCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
@@ -82,7 +71,7 @@ func (w *Workflow) prepareDevelopmentBranch(ctx context.Context, task domain.Tas
 	output, err := runReadOnlyCodex(modelCtx, dir, prompt)
 	cancel()
 	if err != nil {
-		return "", errors.New("Codex 未能生成有效的开发分支名称，请重试确认方案")
+		return "", nil, errors.New("Codex 未能生成有效的开发分支名称，请重试确认方案")
 	}
 	branch := strings.Trim(strings.TrimSpace(output), "`")
 	if len(selected) == 0 {
@@ -91,24 +80,44 @@ func (w *Workflow) prepareDevelopmentBranch(ctx context.Context, task domain.Tas
 			Repositories []string `json:"repositories"`
 		}
 		if json.Unmarshal([]byte(output), &selection) != nil || len(selection.Repositories) == 0 {
-			return "", errors.New("Codex 未能确定需要修改的仓库，请在方案里明确仓库范围后重试")
+			return "", nil, errors.New("Codex 未能确定需要修改的仓库，请在方案里明确仓库范围后重试")
 		}
 		selected, branch = selection.Repositories, selection.Branch
 	}
-	if len(branch) > 64 || !developmentBranchName.MatchString(branch) {
-		return "", errors.New("Codex 未能生成有效的开发分支名称，请重试确认方案")
+	return branch, selected, nil
+}
+
+func (w *Workflow) prepareDevelopmentBranch(ctx context.Context, task domain.Task, planSummary string) (map[string]string, error) {
+	repositories, err := w.GitRepositories(ctx, task.ID)
+	if err != nil {
+		return nil, err
 	}
-	var roots []string
-	for _, repo := range repositories.List {
-		if slices.Contains(selected, repo.Path) {
-			roots = append(roots, repo.Root)
+	if len(repositories.List) == 0 {
+		return nil, errors.New("任务目录中没有可用于创建开发分支的 Git 仓库")
+	}
+	selected := releaseValue[[]string](task.Result["planRepositories"])
+	if len(repositories.List) == 1 && len(selected) == 0 {
+		selected = []string{repositories.List[0].Path}
+	}
+	var branch string
+	if len(selected) == 0 {
+		branch, selected, err = suggestDevelopmentBranch(ctx, task, planSummary, repositories, selected)
+		if err != nil {
+			return nil, err
 		}
 	}
-	if len(roots) != len(selected) || len(roots) == 0 {
-		return "", errors.New("方案中的仓库目录无效或重复，请核对仓库范围后重试")
+
+	var targets []GitRepository
+	for _, repo := range repositories.List {
+		if slices.Contains(selected, repo.Path) {
+			targets = append(targets, repo)
+		}
+	}
+	if len(targets) != len(selected) || len(targets) == 0 {
+		return nil, errors.New("方案中的仓库目录无效或重复，请核对仓库范围后重试")
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return nil, err
 	}
 
 	var unlocks []func()
@@ -117,25 +126,62 @@ func (w *Workflow) prepareDevelopmentBranch(ctx context.Context, task domain.Tas
 			unlock()
 		}
 	}()
-	for _, root := range roots {
-		value, _ := gitOperationLocks.LoadOrStore(root, &sync.Mutex{})
+	for _, repo := range targets {
+		value, _ := gitOperationLocks.LoadOrStore(repo.Root, &sync.Mutex{})
 		mutex := value.(*sync.Mutex)
 		if !mutex.TryLock() {
-			return "", fmt.Errorf("仓库 %s 正在执行其他 Git 操作，请稍后重试", filepath.Base(root))
+			return nil, fmt.Errorf("仓库 %s 正在执行其他 Git 操作，请稍后重试", filepath.Base(repo.Root))
 		}
 		unlocks = append(unlocks, mutex.Unlock)
 	}
 
+	branches := make(map[string]string, len(targets))
+	type checkout struct {
+		repo    GitRepository
+		restore []string
+	}
+	var changed []checkout
+	for _, repo := range targets {
+		current, err := gitReleaseValue(ctx, repo.Root, "branch", "--show-current")
+		if err != nil {
+			return nil, err
+		}
+		if current != "" && current != "main" {
+			branches[repo.Path] = current
+			continue
+		}
+		restore := []string{"switch", "--", current}
+		if current == "" {
+			commit, err := gitReleaseValue(ctx, repo.Root, "rev-parse", "HEAD")
+			if err != nil {
+				return nil, err
+			}
+			restore = []string{"switch", "--detach", commit}
+		}
+		changed = append(changed, checkout{repo, restore})
+	}
+	if len(changed) == 0 {
+		return branches, nil
+	}
+	if branch == "" {
+		branch, _, err = suggestDevelopmentBranch(ctx, task, planSummary, repositories, selected)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(branch) > 64 || !developmentBranchName.MatchString(branch) {
+		return nil, errors.New("Codex 未能生成有效的开发分支名称，请重试确认方案")
+	}
 	for attempt := 1; ; attempt++ {
 		candidate := branch
 		if attempt > 1 {
 			candidate = fmt.Sprintf("%s%d", branch, attempt)
 		}
 		collision := false
-		for _, root := range roots {
-			matches, err := gitReleaseValue(ctx, root, "branch", "--all", "--list", candidate, "*/"+candidate)
+		for _, target := range changed {
+			matches, err := gitReleaseValue(ctx, target.repo.Root, "branch", "--all", "--list", candidate, "*/"+candidate)
 			if err != nil {
-				return "", err
+				return nil, err
 			}
 			collision = collision || matches != ""
 		}
@@ -145,38 +191,19 @@ func (w *Workflow) prepareDevelopmentBranch(ctx context.Context, task domain.Tas
 		}
 	}
 
-	type checkout struct {
-		root    string
-		restore []string
-	}
-	var changed []checkout
-	for _, root := range roots {
-		original, err := gitReleaseValue(ctx, root, "branch", "--show-current")
-		if err != nil {
-			return "", err
-		}
-		restore := []string{"switch", "--", original}
-		if original == "" {
-			commit, err := gitReleaseValue(ctx, root, "rev-parse", "HEAD")
-			if err != nil {
-				return "", err
-			}
-			restore = []string{"switch", "--detach", commit}
-		}
-		changed = append(changed, checkout{root, restore})
-	}
 	for index, current := range changed {
-		if _, err := git(ctx, current.root, "switch", "-c", branch); err != nil {
-			failure := fmt.Errorf("无法切换 %s 到开发分支 %s：%w", filepath.Base(current.root), branch, err)
+		if _, err := git(ctx, current.repo.Root, "switch", "-c", branch); err != nil {
+			failure := fmt.Errorf("无法切换 %s 到开发分支 %s：%w", filepath.Base(current.repo.Root), branch, err)
 			for _, previous := range changed[:index] {
-				if _, restoreErr := git(context.WithoutCancel(ctx), previous.root, previous.restore...); restoreErr != nil {
-					failure = errors.Join(failure, fmt.Errorf("无法恢复 %s 的原分支：%w", filepath.Base(previous.root), restoreErr))
-				} else if _, deleteErr := git(context.WithoutCancel(ctx), previous.root, "branch", "-d", branch); deleteErr != nil {
+				if _, restoreErr := git(context.WithoutCancel(ctx), previous.repo.Root, previous.restore...); restoreErr != nil {
+					failure = errors.Join(failure, fmt.Errorf("无法恢复 %s 的原分支：%w", filepath.Base(previous.repo.Root), restoreErr))
+				} else if _, deleteErr := git(context.WithoutCancel(ctx), previous.repo.Root, "branch", "-d", branch); deleteErr != nil {
 					failure = errors.Join(failure, deleteErr)
 				}
 			}
-			return "", failure
+			return nil, failure
 		}
+		branches[current.repo.Path] = branch
 	}
-	return branch, nil
+	return branches, nil
 }

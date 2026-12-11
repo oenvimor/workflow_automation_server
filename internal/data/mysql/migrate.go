@@ -70,7 +70,7 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 	if err := applyMigration(db, 5, func(tx *gorm.DB) error { return tx.Exec(migrations.CreateRequirements).Error }); err != nil {
 		return err
 	}
-	return applyMigration(db, 6, func(tx *gorm.DB) error {
+	if err := applyMigration(db, 6, func(tx *gorm.DB) error {
 		var columns int
 		if err := tx.Raw("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?", requirementTable, "images_json").Scan(&columns).Error; err != nil {
 			return err
@@ -79,6 +79,33 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 			return nil
 		}
 		return tx.Exec(migrations.AddRequirementContent).Error
+	}); err != nil {
+		return err
+	}
+	if err := applyMigration(db, 7, func(tx *gorm.DB) error { return tx.Exec(migrations.CreateIterations).Error }); err != nil {
+		return err
+	}
+	if err := applyMigration(db, 8, func(tx *gorm.DB) error {
+		var columns int
+		if err := tx.Raw("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?", requirementTable, "iteration_id").Scan(&columns).Error; err != nil {
+			return err
+		}
+		if columns > 0 {
+			return nil
+		}
+		return tx.Exec(migrations.LinkRequirementIterations).Error
+	}); err != nil {
+		return err
+	}
+	return applyMigration(db, 9, func(tx *gorm.DB) error {
+		var columns int
+		if err := tx.Raw("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?", requirementTable, "body_html").Scan(&columns).Error; err != nil {
+			return err
+		}
+		if columns > 0 {
+			return nil
+		}
+		return tx.Exec(migrations.AddRequirementRichContent).Error
 	})
 }
 

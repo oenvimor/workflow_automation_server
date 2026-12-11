@@ -62,6 +62,9 @@ func validateRequirement(input domain.RequirementInput) (domain.RequirementInput
 		}
 		input.DueDate = date.Format(domain.RequirementDeadlineLayout)
 	}
+	if len(input.BodyHTML) > 512<<10 {
+		return input, &RequirementValidationError{"需求正文格式数据最多 512 KB"}
+	}
 	images, err := validateRequirementImages(input.Body, input.Images)
 	input.Images = images
 	return input, err
@@ -119,6 +122,9 @@ func validateRequirementImages(body string, images []domain.RequirementImage) ([
 
 func (w *Workflow) ListRequirements(ctx context.Context, filter domain.RequirementFilter) (domain.RequirementPage, error) {
 	filter.Keyword = strings.TrimSpace(filter.Keyword)
+	if filter.IterationID != "" && !validIterationID(filter.IterationID) {
+		return domain.RequirementPage{}, &RequirementValidationError{"迭代 ID 无效"}
+	}
 	if (filter.Status != "" && filter.Status != "all" && filter.Status != "pending" && filter.Status != "converted") ||
 		!validRequirementPriority(filter.Priority) || utf8.RuneCountInString(filter.Keyword) > 200 {
 		return domain.RequirementPage{}, &RequirementValidationError{"筛选条件无效"}
@@ -135,6 +141,9 @@ func (w *Workflow) CreateRequirement(ctx context.Context, input domain.Requireme
 	if err != nil {
 		return domain.Requirement{}, err
 	}
+	if input.IterationID != "" && !validIterationID(input.IterationID) {
+		return domain.Requirement{}, &RequirementValidationError{"迭代 ID 无效"}
+	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	item := domain.Requirement{RequirementInput: input, ID: uuid.NewString(), CreatedAt: now, UpdatedAt: now}
 	return item, w.repo.CreateRequirement(ctx, item)
@@ -144,6 +153,9 @@ func (w *Workflow) UpdateRequirement(ctx context.Context, id string, input domai
 	input, err := validateRequirement(input)
 	if err != nil {
 		return err
+	}
+	if input.UpdateIteration && input.IterationID != "" && !validIterationID(input.IterationID) {
+		return &RequirementValidationError{"迭代 ID 无效"}
 	}
 	return w.repo.UpdateRequirement(ctx, id, input)
 }

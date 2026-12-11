@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	driver "github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"workflow-automation/internal/domain"
@@ -15,6 +16,8 @@ import (
 const requirementTable = "workflow_requirements"
 
 type requirementRow struct {
+	BodyHTML                             string
+	IterationID, IterationName           string
 	ID, Title, Body, SourceURL, Priority string
 	DingTalkURL                          string
 	ImagesJSON                           string
@@ -27,9 +30,9 @@ type requirementRow struct {
 func (row requirementRow) requirement() domain.Requirement {
 	item := domain.Requirement{
 		ID: row.ID, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
-		TaskArchived: row.TaskArchived,
+		TaskArchived: row.TaskArchived, IterationName: row.IterationName,
 		RequirementInput: domain.RequirementInput{
-			Title: row.Title, Body: row.Body, SourceURL: row.SourceURL, DingTalkURL: row.DingTalkURL, Priority: row.Priority,
+			IterationID: row.IterationID, Title: row.Title, Body: row.Body, BodyHTML: row.BodyHTML, SourceURL: row.SourceURL, DingTalkURL: row.DingTalkURL, Priority: row.Priority,
 		},
 	}
 	if row.DueDate != nil {
@@ -52,8 +55,9 @@ func (row requirementRow) requirement() domain.Requirement {
 
 func requirementQuery(db *gorm.DB) *gorm.DB {
 	return db.Table(requirementTable + " AS r").
-		Select("r.*, t.phase AS task_phase, t.status AS task_status, t.archived_at IS NOT NULL AS task_archived").
-		Joins("LEFT JOIN workflow_tasks AS t ON t.id = CONVERT(r.task_id USING ascii)")
+		Select("r.*, i.name AS iteration_name, t.phase AS task_phase, t.status AS task_status, t.archived_at IS NOT NULL AS task_archived").
+		Joins("LEFT JOIN workflow_tasks AS t ON t.id = CONVERT(r.task_id USING ascii)").
+		Joins("LEFT JOIN " + iterationTable + " AS i ON i.id = r.iteration_id")
 }
 
 func (s *Store) ListRequirementSummaries(ctx context.Context) ([]domain.Requirement, error) {
@@ -71,6 +75,9 @@ func (s *Store) ListRequirementSummaries(ctx context.Context) ([]domain.Requirem
 
 func (s *Store) ListRequirements(ctx context.Context, filter domain.RequirementFilter) (domain.RequirementPage, error) {
 	query := s.db.WithContext(ctx).Table(requirementTable + " AS r")
+	if filter.IterationID != "" {
+		query = query.Where("r.iteration_id = ?", filter.IterationID)
+	}
 	switch filter.Status {
 	case "converted":
 		query = query.Where("r.task_id IS NOT NULL")
@@ -98,7 +105,7 @@ func (s *Store) ListRequirements(ctx context.Context, filter domain.RequirementF
 	page.Page = min(max(filter.Page, 1), max(lastPage, 1))
 	// The list displays titles and metadata. Full text is read by the detail endpoint.
 	var rows []requirementRow
-	err := requirementQuery(query).Select("r.id, r.title, r.source_url, r.ding_talk_url, r.priority, r.due_date, r.task_id, r.created_at, r.updated_at, t.phase AS task_phase, t.status AS task_status, t.archived_at IS NOT NULL AS task_archived").
+	err := requirementQuery(query).Select("r.id, r.title, r.iteration_id, i.name AS iteration_name, r.source_url, r.ding_talk_url, r.priority, r.due_date, r.task_id, r.created_at, r.updated_at, t.phase AS task_phase, t.status AS task_status, t.archived_at IS NOT NULL AS task_archived").
 		Order("CASE r.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, r.created_at DESC, r.id DESC").Limit(page.PageSize).Offset((page.Page - 1) * page.PageSize).Find(&rows).Error
 	for _, row := range rows {
 		page.List = append(page.List, row.requirement())
@@ -130,7 +137,7 @@ func requirementFields(input domain.RequirementInput) map[string]any {
 		imagesJSON = string(encoded)
 	}
 	return map[string]any{
-		"title": input.Title, "body": input.Body, "source_url": input.SourceURL,
+		"title": input.Title, "body": input.Body, "body_html": input.BodyHTML, "source_url": input.SourceURL,
 		"ding_talk_url": input.DingTalkURL, "images_json": imagesJSON,
 		"priority": input.Priority, "due_date": dueDate, "updated_at": time.Now().UTC(),
 	}
@@ -139,12 +146,30 @@ func requirementFields(input domain.RequirementInput) map[string]any {
 func (s *Store) CreateRequirement(ctx context.Context, item domain.Requirement) error {
 	fields := requirementFields(item.RequirementInput)
 	fields["id"], fields["created_at"], fields["updated_at"] = item.ID, item.CreatedAt, item.UpdatedAt
-	return s.db.WithContext(ctx).Table(requirementTable).Create(fields).Error
+	if item.IterationID != "" {
+		fields["iteration_id"] = item.IterationID
+	}
+	err := s.db.WithContext(ctx).Table(requirementTable).Create(fields).Error
+	var mysqlErr *driver.MySQLError
+	if item.IterationID != "" && errors.As(err, &mysqlErr) && mysqlErr.Number == 1452 {
+		return domain.ErrIterationNotFound
+	}
+	return err
 }
 
 func (s *Store) UpdateRequirement(ctx context.Context, id string, input domain.RequirementInput) error {
-	result := s.db.WithContext(ctx).Table(requirementTable).Where("id = ?", id).
-		Updates(requirementFields(input))
+	fields := requirementFields(input)
+	if input.UpdateIteration {
+		fields["iteration_id"] = nil
+		if input.IterationID != "" {
+			fields["iteration_id"] = input.IterationID
+		}
+	}
+	result := s.db.WithContext(ctx).Table(requirementTable).Where("id = ?", id).Updates(fields)
+	var mysqlErr *driver.MySQLError
+	if input.UpdateIteration && errors.As(result.Error, &mysqlErr) && mysqlErr.Number == 1452 {
+		return domain.ErrIterationNotFound
+	}
 	if result.Error != nil || result.RowsAffected != 0 {
 		return result.Error
 	}

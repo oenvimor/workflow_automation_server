@@ -20,16 +20,20 @@ type RequirementImage struct {
 }
 
 type RequirementInput struct {
-	Title       string             `json:"title"`
-	Body        string             `json:"body"`
-	SourceURL   string             `json:"sourceUrl"`
-	DingTalkURL string             `json:"dingTalkUrl"`
-	Images      []RequirementImage `json:"images,omitempty"`
-	Priority    string             `json:"priority"`
-	DueDate     string             `json:"dueDate"`
+	BodyHTML        string             `json:"bodyHtml,omitempty"`
+	UpdateIteration bool               `json:"-"`
+	IterationID     string             `json:"iterationId,omitempty"`
+	Title           string             `json:"title"`
+	Body            string             `json:"body"`
+	SourceURL       string             `json:"sourceUrl"`
+	DingTalkURL     string             `json:"dingTalkUrl"`
+	Images          []RequirementImage `json:"images,omitempty"`
+	Priority        string             `json:"priority"`
+	DueDate         string             `json:"dueDate"`
 }
 
 type Requirement struct {
+	IterationName string `json:"iterationName,omitempty"`
 	RequirementInput
 	ID           string    `json:"id"`
 	TaskID       string    `json:"taskId,omitempty"`
@@ -43,8 +47,8 @@ type Requirement struct {
 const RequirementPageSize = 20
 
 type RequirementFilter struct {
-	Status, Keyword, Priority string
-	Page, PageSize            int
+	Status, Keyword, Priority, IterationID string
+	Page, PageSize                         int
 }
 
 type RequirementPage struct {

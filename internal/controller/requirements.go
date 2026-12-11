@@ -27,7 +27,7 @@ func (c *Workflow) ListRequirements(w http.ResponseWriter, r *http.Request) {
 	page, _ := strconv.Atoi(q.Get("page"))
 	pageSize, _ := strconv.Atoi(q.Get("pageSize"))
 	result, err := c.service.ListRequirements(r.Context(), domain.RequirementFilter{
-		Status: q.Get("status"), Keyword: q.Get("keyword"), Priority: q.Get("priority"), Page: page, PageSize: pageSize,
+		IterationID: q.Get("iterationId"), Status: q.Get("status"), Keyword: q.Get("keyword"), Priority: q.Get("priority"), Page: page, PageSize: pageSize,
 	})
 	if err != nil {
 		writeRequirementError(w, err)
@@ -67,11 +67,18 @@ func (c *Workflow) UpdateRequirement(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var input domain.RequirementInput
+	var input struct {
+		domain.RequirementInput
+		IterationID *string `json:"iterationId"`
+	}
 	if !decodeLimited(w, r, &input, requirementBodyLimit) {
 		return
 	}
-	if err := c.service.UpdateRequirement(r.Context(), id, input); err != nil {
+	if input.IterationID != nil {
+		input.RequirementInput.IterationID = *input.IterationID
+		input.UpdateIteration = true
+	}
+	if err := c.service.UpdateRequirement(r.Context(), id, input.RequirementInput); err != nil {
 		writeRequirementError(w, err)
 		return
 	}
@@ -95,10 +102,46 @@ func writeRequirementError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &invalid):
 		writeError(w, http.StatusBadRequest, "validation_error", err.Error())
+	case errors.Is(err, domain.ErrIterationNameExists):
+		writeError(w, http.StatusConflict, "iteration_name_exists", err.Error())
+	case errors.Is(err, domain.ErrIterationNotFound):
+		writeError(w, http.StatusNotFound, "iteration_not_found", err.Error())
 	case errors.Is(err, domain.ErrRequirementNotFound):
 		writeError(w, http.StatusNotFound, "requirement_not_found", err.Error())
 	default:
 		log.Printf("requirement request failed: %v", err)
 		writeError(w, http.StatusServiceUnavailable, "mysql_unavailable", "暂时无法访问需求数据，请重试")
 	}
+}
+
+func (c *Workflow) ListIterations(w http.ResponseWriter, r *http.Request) {
+	items, err := c.service.ListIterations(r.Context())
+	if err != nil {
+		writeRequirementError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"list": items})
+}
+
+func (c *Workflow) CreateIteration(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Name string `json:"name"`
+	}
+	if !decodeLimited(w, r, &input, 4096) {
+		return
+	}
+	item, err := c.service.CreateIteration(r.Context(), input.Name)
+	if err != nil {
+		writeRequirementError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, item)
+}
+
+func (c *Workflow) DeleteIteration(w http.ResponseWriter, r *http.Request) {
+	if err := c.service.DeleteIteration(r.Context(), r.URL.Query().Get("iterationId")); err != nil {
+		writeRequirementError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, nil)
 }

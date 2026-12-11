@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -680,7 +681,7 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			if draftingSplit(task) {
 				return w.approveSplitPlan(ctx, task, approval, action, options, run)
 			}
-			branch, err := w.prepareSplitBranch(ctx, task, approval.Reason)
+			branches, err := w.prepareSplitBranch(ctx, task, approval.Reason)
 			if err != nil {
 				return err
 			}
@@ -690,11 +691,22 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 				result["initialApprovedPlan"] = result["summary"]
 			}
 			result["approvedPlanSummary"] = approval.Reason
-			result["developmentBranch"] = branch
+			result["developmentBranches"] = branches
+			delete(result, "developmentBranch")
+			var branchLabels []string
+			for path, branch := range branches {
+				branchLabels = append(branchLabels, path+" · "+branch)
+			}
+			slices.Sort(branchLabels)
+			if len(branches) == 1 {
+				for _, branch := range branches {
+					result["developmentBranch"] = branch
+				}
+			}
 			if err := w.repo.CompleteApproval(ctx, approval.ID, id, "approved", action.Comment, "development", "running", result); err != nil {
 				return err
 			}
-			_ = w.repo.AppendEvent(ctx, id, "system", "已切换到开发分支："+branch)
+			_ = w.repo.AppendEvent(ctx, id, "system", "开发分支："+strings.Join(branchLabels, "、"))
 			w.conversationStreams.publish(id, ConversationUpdate{Type: "task_updated"})
 			task.Phase, task.Status, task.Result = "development", "running", result
 			if err := w.startCodexPhase(ctx, task, options, run); err != nil {

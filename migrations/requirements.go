@@ -7,3 +7,12 @@ var CreateRequirements string
 
 //go:embed 006_requirement_content.sql
 var AddRequirementContent string
+
+//go:embed 007_create_iterations.sql
+var CreateIterations string
+
+//go:embed 008_link_requirement_iterations.sql
+var LinkRequirementIterations string
+
+//go:embed 009_requirement_rich_content.sql
+var AddRequirementRichContent string

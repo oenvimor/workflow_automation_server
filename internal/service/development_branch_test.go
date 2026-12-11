@@ -25,7 +25,7 @@ func TestPrepareDevelopmentBranchUsesHistoryAndPreservesChanges(t *testing.T) {
 		}
 		return output
 	}
-	run("init", "-b", "dev")
+	run("init", "-b", "main")
 	run("config", "user.name", "Workbench Test")
 	run("config", "user.email", "workbench@example.test")
 	path := filepath.Join(root, "report.txt")
@@ -49,11 +49,12 @@ func TestPrepareDevelopmentBranchUsesHistoryAndPreservesChanges(t *testing.T) {
 	task := &domain.Task{ID: "abc12345-test", RepositoryPath: temp, Description: "修复统计错误",
 		Result: map[string]any{"planRepositories": []string{"repo"}}}
 	w := New(&recoveryStore{task: task})
-	branch, err := w.prepareDevelopmentBranch(ctx, *task, "修复报表统计")
+	branches, err := w.prepareDevelopmentBranch(ctx, *task, "修复报表统计")
+	branch := branches["repo"]
 	if err != nil || branch != "fix-report-count" || run("branch", "--show-current") != branch {
 		t.Fatalf("unexpected development branch %q: %v", branch, err)
 	}
-	if output, err := gitReleaseValue(ctx, other, "branch", "--show-current"); err != nil || output != "dev" {
+	if output, err := gitReleaseValue(ctx, other, "branch", "--show-current"); err != nil || output != "main" {
 		t.Fatalf("仅供阅读的仓库切换了分支: %q, %v", output, err)
 	}
 	if output, err := gitReleaseValue(ctx, other, "branch", "--list", branch); err != nil || output != "" {
@@ -62,4 +63,14 @@ func TestPrepareDevelopmentBranchUsesHistoryAndPreservesChanges(t *testing.T) {
 	if !strings.Contains(run("diff"), "+待处理的本地变更") {
 		t.Fatal("local workspace changes were lost")
 	}
+	run("switch", "-c", "my/selected-branch")
+	t.Setenv("CODEX_BIN", filepath.Join(temp, "missing-codex"))
+	reused, err := w.prepareDevelopmentBranch(ctx, *task, "继续开发")
+	if err != nil || reused["repo"] != "my/selected-branch" || run("branch", "--show-current") != reused["repo"] {
+		t.Fatalf("selected branch was not reused: %v, %v", reused, err)
+	}
+	if !strings.Contains(run("diff"), "+待处理的本地变更") {
+		t.Fatal("reusing a branch lost workspace changes")
+	}
+
 }
