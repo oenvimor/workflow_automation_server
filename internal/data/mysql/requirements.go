@@ -194,7 +194,17 @@ func (s *Store) CreateTaskForRequirement(ctx context.Context, id string, task do
 			return err
 		}
 		if row.TaskID != nil {
-			return &domain.RequirementConverted{TaskID: *row.TaskID}
+			var linked taskRecord
+			loadErr := tx.Select("archived_at").First(&linked, "id = ?", *row.TaskID).Error
+			if errors.Is(loadErr, gorm.ErrRecordNotFound) {
+				return &domain.RequirementConverted{TaskID: *row.TaskID}
+			}
+			if loadErr != nil {
+				return loadErr
+			}
+			if linked.ArchivedAt == nil {
+				return &domain.RequirementConverted{TaskID: *row.TaskID}
+			}
 		}
 		if err := insertTask(tx, task); err != nil {
 			return err

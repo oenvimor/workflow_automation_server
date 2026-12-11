@@ -20,6 +20,7 @@ STABLE = LOCAL / "workflow"
 STATE_DIR = STABLE / ".workbench-release"
 STATE_FILE = STATE_DIR / "state.json"
 VERSION_BASELINE = STABLE / "version-baseline.json"
+RELEASE_STEPS = 8
 
 
 def read_state():
@@ -38,10 +39,17 @@ def stable_version(state):
     return version
 
 
-def write_state(status, message, release=None, version_base=None):
+def write_state(status, message, release=None, version_base=None, step=None, reset=False):
     previous = read_state()
     history = previous.get("releases", [])
     data = {"status": status, "message": message, "stableVersion": stable_version(previous)}
+    progress = {} if reset else previous.get("progress", {})
+    if step is not None or progress:
+        steps = list(progress.get("events", []))
+        if not steps or steps[-1]["message"] != message:
+            steps.append({"message": message, "at": datetime.now(timezone.utc).isoformat()})
+        current = step if step is not None else progress.get("step", 1)
+        data["progress"] = {"step": current, "total": RELEASE_STEPS, "events": steps}
     if release is not None:
         data["stableVersion"] = release["version"]
         history = [*history, release]
@@ -58,8 +66,8 @@ def write_state(status, message, release=None, version_base=None):
     return data
 
 
-def save_state(status, message, release=None, version_base=None):
-    write_state(status, message, release, version_base)
+def save_state(status, message, release=None, version_base=None, step=None):
+    write_state(status, message, release, version_base, step)
     print(message, flush=True)
 
 
@@ -219,7 +227,7 @@ def publish():
     current_version = stable_version(state)
     pairs = [(label, ITERATION / name, STABLE / name) for label, name in REPOSITORIES.items()]
     for label, dev, main in pairs:
-        save_state("running", f"核对{label} dev、main 和远端状态")
+        save_state("running", f"核对{label} dev、main 和远端状态", step=1)
         check_repository(dev, main)
     # Keep the original baseline across retries, including after a partial push to main.
     previous_releases = state.get("releases", [])
@@ -234,12 +242,13 @@ def publish():
         snapshots.append((label, dev, git(dev, "rev-parse", "HEAD"), git(dev, "write-tree")))
 
     for label, dev, _, _ in snapshots:
-        save_state("running", f"验证迭代版{label}")
+        save_state("running", f"验证迭代版{label}", step=2)
         if label == "前端":
             run(dev, "npm", "run", "build")
         else:
             run(dev, "go", "test", "./...")
 
+    save_state("running", "确定稳定版版本号并生成提交说明", step=3)
     target_version, decision = release_version(current_version, snapshots, version_base)
 
     subjects = {}
@@ -260,12 +269,12 @@ def publish():
         if dev in subjects:
             run(dev, "git", "commit", "-m", subjects[dev])
         published[dev] = git(dev, "rev-parse", "dev")
-        save_state("running", f"推送{label} dev")
+        save_state("running", f"推送{label} dev", step=4)
         run(dev, "git", "push", "origin", "dev")
 
     stable_commits = {}
     for label, dev, main in pairs:
-        save_state("running", f"合并并推送{label} main")
+        save_state("running", f"合并并推送{label} main", step=5)
         run(main, "git", "fetch", "origin", "main", "dev")
         if git(main, "status", "--porcelain") or git(main, "branch", "--show-current") != "main":
             raise RuntimeError(f"{main.name} 的稳定目录在发布期间发生变化。")
@@ -276,11 +285,12 @@ def publish():
         run(main, "git", "push", "origin", "main")
         stable_commits[main.name] = git(main, "rev-parse", "HEAD")
 
-    save_state("running", "重启稳定版并验证页面与健康接口")
+    save_state("running", "重启稳定版并验证页面与健康接口", step=6)
     restart(STABLE, "start-stable.sh", 5173, 8787)
-    save_state("running", "重启迭代版并验证页面与健康接口")
+    save_state("running", "重启迭代版并验证页面与健康接口", step=7)
     run(ITERATION, "./start-iteration.sh", "--prepare")
     restart(ITERATION, "start-iteration.sh", 5174, 8788)
+    save_state("running", "记录稳定版发布结果", step=8)
     release = {
         "version": target_version,
         "releasedAt": datetime.now(timezone.utc).isoformat(),
@@ -300,7 +310,7 @@ def start():
             print(json.dumps({"status": "running", "message": "已有稳定版更新正在执行。"}, ensure_ascii=False))
             return
         with open(STATE_DIR / "release.log", "wb") as log:
-            state = write_state("running", "正在准备稳定版更新。")
+            state = write_state("running", "正在准备稳定版更新。", step=1, reset=True)
             try:
                 subprocess.Popen(
                     [sys.executable, str(Path(__file__).resolve()), "--worker", str(lock.fileno())],

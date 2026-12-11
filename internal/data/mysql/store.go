@@ -187,19 +187,25 @@ func (s *Store) SetArchived(ctx context.Context, id string, archived bool, group
 	})
 }
 
-func (s *Store) MoveArchivedTask(ctx context.Context, id, groupID string) error {
+func (s *Store) MoveArchivedTasks(ctx context.Context, ids []string, groupID string) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := lockArchiveGroup(tx, groupID, "UPDATE"); err != nil {
 			return err
 		}
-		var task taskRecord
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&task, "id = ?", id).Error; err != nil {
+		var tasks []taskRecord
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "status", "archived_at").
+			Where("id IN ?", ids).Order("id").Find(&tasks).Error; err != nil {
 			return err
 		}
-		if task.ArchivedAt == nil && task.Status != "archived" {
-			return domain.ErrTaskNotArchived
+		if len(tasks) != len(ids) {
+			return gorm.ErrRecordNotFound
 		}
-		return tx.Model(&task).Update("archive_group_id", groupID).Error
+		for _, task := range tasks {
+			if task.ArchivedAt == nil && task.Status != "archived" {
+				return domain.ErrTaskNotArchived
+			}
+		}
+		return tx.Model(&taskRecord{}).Where("id IN ?", ids).Update("archive_group_id", groupID).Error
 	})
 }
 

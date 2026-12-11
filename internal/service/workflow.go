@@ -146,6 +146,7 @@ func (w *Workflow) Status(ctx context.Context) (domain.SystemStatus, error) {
 }
 
 func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementationApproach, requirementID string, options codex.TurnOptions, splitMode bool) (domain.Task, error) {
+	var requirementTitle string
 	if requirementID != "" {
 		item, err := w.repo.GetRequirement(ctx, requirementID)
 		switch {
@@ -153,9 +154,10 @@ func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementa
 			return domain.Task{}, err
 		case err != nil:
 			return domain.Task{}, &PersistenceError{Err: err}
-		case item.TaskID != "":
+		case item.TaskID != "" && !item.TaskArchived:
 			return domain.Task{}, &domain.RequirementConverted{TaskID: item.TaskID}
 		}
+		requirementTitle = item.Title
 	}
 	log.Printf("task create: stage=validate repository_path=%q", path)
 	path = strings.TrimSpace(path)
@@ -176,7 +178,9 @@ func (w *Workflow) Create(ctx context.Context, id, path, requirement, implementa
 	}
 	log.Printf("task create: stage=validate complete repository_path=%q", path)
 	title := fallbackTaskTitle(requirement)
-	if generated, titleErr := generateTaskTitle(ctx, path, requirement, implementationApproach); titleErr == nil {
+	if requirementTitle != "" {
+		title = requirementTitle
+	} else if generated, titleErr := generateTaskTitle(ctx, path, requirement, implementationApproach); titleErr == nil {
 		title = generated
 	} else {
 		log.Printf("task create: stage=generate_title fallback err=%v", titleErr)
@@ -487,11 +491,11 @@ func (w *Workflow) SetArchived(ctx context.Context, id string, archived bool, gr
 	return nil
 }
 
-func (w *Workflow) MoveArchivedTask(ctx context.Context, id, groupID string) error {
+func (w *Workflow) MoveArchivedTasks(ctx context.Context, ids []string, groupID string) error {
 	if groupID == "" {
 		groupID = domain.DefaultArchiveGroupID
 	}
-	return w.repo.MoveArchivedTask(ctx, id, groupID)
+	return w.repo.MoveArchivedTasks(ctx, ids, groupID)
 }
 
 func (w *Workflow) Send(ctx context.Context, id, message string, options codex.TurnOptions) error {

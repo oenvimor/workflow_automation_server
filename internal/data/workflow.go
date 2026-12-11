@@ -29,7 +29,7 @@ type WorkflowStore interface {
 	TransitionSplitTask(context.Context, domain.Task, string, string, map[string]any) error
 	SetPhaseAndResult(context.Context, string, string, string, map[string]any) error
 	SetArchived(context.Context, string, bool, string) error
-	MoveArchivedTask(context.Context, string, string) error
+	MoveArchivedTasks(context.Context, []string, string) error
 	ListArchiveGroups(context.Context) ([]domain.ArchiveGroup, error)
 	CreateArchiveGroup(context.Context, domain.ArchiveGroup) error
 	RenameArchiveGroup(context.Context, string, string) error

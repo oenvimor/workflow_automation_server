@@ -83,12 +83,30 @@ func (c *Workflow) ReorderArchiveGroups(w http.ResponseWriter, r *http.Request) 
 func (c *Workflow) MoveArchivedTask(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		taskRequest
-		GroupID string `json:"groupId"`
+		TaskIDs []string `json:"taskIds"`
+		GroupID string   `json:"groupId"`
 	}
-	if !decode(w, r, &req) || !validateTaskID(w, req.TaskID) {
+	if !decodeLimited(w, r, &req, 16<<10) {
 		return
 	}
-	err := c.service.MoveArchivedTask(r.Context(), req.TaskID, req.GroupID)
+	if req.TaskID != "" && len(req.TaskIDs) == 0 {
+		req.TaskIDs = []string{req.TaskID}
+	} else if req.TaskID != "" || len(req.TaskIDs) == 0 || len(req.TaskIDs) > 200 {
+		writeError(w, http.StatusBadRequest, "invalid_task_ids", "请选择 1 至 200 个归档任务")
+		return
+	}
+	seen := make(map[string]bool, len(req.TaskIDs))
+	for _, id := range req.TaskIDs {
+		if !validateTaskID(w, id) {
+			return
+		}
+		if seen[id] {
+			writeError(w, http.StatusBadRequest, "invalid_task_ids", "归档任务不能重复选择")
+			return
+		}
+		seen[id] = true
+	}
+	err := c.service.MoveArchivedTasks(r.Context(), req.TaskIDs, req.GroupID)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "任务不存在")
 		return

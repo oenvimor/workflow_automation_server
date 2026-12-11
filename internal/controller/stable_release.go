@@ -13,10 +13,20 @@ import (
 	"time"
 )
 
+type stableReleaseProgress struct {
+	Step   int `json:"step"`
+	Total  int `json:"total"`
+	Events []struct {
+		Message string    `json:"message"`
+		At      time.Time `json:"at"`
+	} `json:"events"`
+}
+
 type stableReleaseState struct {
-	Status    string     `json:"status"`
-	Message   string     `json:"message"`
-	UpdatedAt *time.Time `json:"updatedAt,omitempty"`
+	Progress  *stableReleaseProgress `json:"progress,omitempty"`
+	Status    string                 `json:"status"`
+	Message   string                 `json:"message"`
+	UpdatedAt *time.Time             `json:"updatedAt,omitempty"`
 }
 
 func stableReleasePaths() (script, stateDirectory string, err error) {
