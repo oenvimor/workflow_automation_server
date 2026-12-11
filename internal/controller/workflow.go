@@ -408,7 +408,7 @@ func (c *Workflow) setTaskArchived(w http.ResponseWriter, r *http.Request, taskI
 	if err := c.service.SetArchived(r.Context(), taskID, archived, groupID); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeError(w, 404, "not_found", "任务不存在")
-		} else if errors.Is(err, domain.ErrArchiveGroupNotFound) {
+		} else if errors.Is(err, domain.ErrArchiveGroupNotFound) || errors.Is(err, domain.ErrArchiveTrashProtected) {
 			writeArchiveGroupError(w, err)
 		} else {
 			writeError(w, 500, "archive_error", err.Error())

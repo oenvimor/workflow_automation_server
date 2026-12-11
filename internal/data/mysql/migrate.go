@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -97,7 +98,7 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 	}); err != nil {
 		return err
 	}
-	return applyMigration(db, 9, func(tx *gorm.DB) error {
+	if err := applyMigration(db, 9, func(tx *gorm.DB) error {
 		var columns int
 		if err := tx.Raw("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?", requirementTable, "body_html").Scan(&columns).Error; err != nil {
 			return err
@@ -106,6 +107,20 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 			return nil
 		}
 		return tx.Exec(migrations.AddRequirementRichContent).Error
+	}); err != nil {
+		return err
+	}
+	return applyMigration(db, 10, func(tx *gorm.DB) error {
+		return tx.Transaction(func(tx *gorm.DB) error {
+			for _, statement := range strings.Split(migrations.CreateArchiveTrash, ";") {
+				if statement = strings.TrimSpace(statement); statement != "" {
+					if err := tx.Exec(statement).Error; err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
 	})
 }
 

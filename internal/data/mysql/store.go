@@ -174,6 +174,9 @@ func (s *Store) SetArchived(ctx context.Context, id string, archived bool, group
 			updates["archived_status"] = &previousStatus
 			updates["archived_at"] = &now
 		} else if !archived && task.ArchivedAt != nil {
+			if task.ArchiveGroupID != nil && *task.ArchiveGroupID == domain.TrashArchiveGroupID {
+				return domain.ErrArchiveTrashProtected
+			}
 			previousStatus := "running"
 			if task.ArchivedStatus != nil && *task.ArchivedStatus != "" {
 				previousStatus = *task.ArchivedStatus
@@ -193,7 +196,7 @@ func (s *Store) MoveArchivedTasks(ctx context.Context, ids []string, groupID str
 			return err
 		}
 		var tasks []taskRecord
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "status", "archived_at").
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "status", "archived_at", "archive_group_id").
 			Where("id IN ?", ids).Order("id").Find(&tasks).Error; err != nil {
 			return err
 		}
@@ -201,11 +204,18 @@ func (s *Store) MoveArchivedTasks(ctx context.Context, ids []string, groupID str
 			return gorm.ErrRecordNotFound
 		}
 		for _, task := range tasks {
+			if task.ArchiveGroupID != nil && *task.ArchiveGroupID == domain.TrashArchiveGroupID {
+				return domain.ErrArchiveTrashProtected
+			}
 			if task.ArchivedAt == nil && task.Status != "archived" {
 				return domain.ErrTaskNotArchived
 			}
 		}
-		return tx.Model(&taskRecord{}).Where("id IN ?", ids).Update("archive_group_id", groupID).Error
+		updates := map[string]any{"archive_group_id": groupID}
+		if groupID == domain.TrashArchiveGroupID {
+			updates["archived_at"] = time.Now().UTC()
+		}
+		return tx.Model(&taskRecord{}).Where("id IN ?", ids).Updates(updates).Error
 	})
 }
 

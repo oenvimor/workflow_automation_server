@@ -16,3 +16,6 @@ var LinkRequirementIterations string
 
 //go:embed 009_requirement_rich_content.sql
 var AddRequirementRichContent string
+
+//go:embed 010_archive_trash.sql
+var CreateArchiveTrash string

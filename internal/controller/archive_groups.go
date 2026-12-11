@@ -125,7 +125,7 @@ func writeArchiveGroupError(w http.ResponseWriter, err error) {
 		status = http.StatusNotFound
 	case errors.Is(err, domain.ErrArchiveGroupDepth), errors.Is(err, service.ErrInvalidArchiveGroupName):
 		status = http.StatusBadRequest
-	case errors.Is(err, domain.ErrTaskNotArchived), errors.Is(err, domain.ErrArchiveGroupNameExists), errors.Is(err, domain.ErrArchiveGroupOrder), errors.Is(err, domain.ErrDeleteDefaultArchiveGroup):
+	case errors.Is(err, domain.ErrArchiveTrashProtected), errors.Is(err, domain.ErrTaskNotArchived), errors.Is(err, domain.ErrArchiveGroupNameExists), errors.Is(err, domain.ErrArchiveGroupOrder), errors.Is(err, domain.ErrDeleteDefaultArchiveGroup):
 		status = http.StatusConflict
 	}
 	writeError(w, status, "archive_group_error", err.Error())

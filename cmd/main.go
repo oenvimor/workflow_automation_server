@@ -53,5 +53,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	cleanupCtx, stopCleanup := context.WithCancel(context.Background())
+	cleanupDone := make(chan struct{})
+	go func() {
+		defer close(cleanupDone)
+		mysql.New(db).RunArchiveTrashCleanup(cleanupCtx)
+	}()
+	defer func() {
+		stopCleanup()
+		<-cleanupDone
+	}()
 	return server.Run(cfg.HTTPAddr, handler)
 }

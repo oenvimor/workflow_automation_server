@@ -6,6 +6,9 @@ import (
 )
 
 const DefaultArchiveGroupID = "default"
+const TrashArchiveGroupID = "trash"
+
+var ErrArchiveTrashProtected = errors.New("垃圾箱是固定分组，其中的任务无法恢复或移出")
 
 var (
 	ErrTaskNotArchived           = errors.New("只有已归档的任务可以移动分组")

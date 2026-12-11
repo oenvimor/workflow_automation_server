@@ -23,6 +23,9 @@ func (s *Store) ListArchiveGroups(ctx context.Context) ([]domain.ArchiveGroup, e
 }
 
 func (s *Store) CreateArchiveGroup(ctx context.Context, group domain.ArchiveGroup) error {
+	if group.ParentID == domain.TrashArchiveGroupID {
+		return domain.ErrArchiveTrashProtected
+	}
 	return s.archiveGroupTransaction(ctx, func(tx *gorm.DB) error {
 		if group.ParentID != "" {
 			var parent archiveGroupRecord
@@ -46,6 +49,9 @@ func (s *Store) CreateArchiveGroup(ctx context.Context, group domain.ArchiveGrou
 }
 
 func (s *Store) RenameArchiveGroup(ctx context.Context, id, name string) error {
+	if id == domain.TrashArchiveGroupID {
+		return domain.ErrArchiveTrashProtected
+	}
 	db := s.db.WithContext(ctx)
 	var record archiveGroupRecord
 	if err := db.First(&record, "id = ?", id).Error; err != nil {
@@ -75,6 +81,9 @@ func (s *Store) archiveGroupTransaction(ctx context.Context, operation func(*gor
 }
 
 func (s *Store) DeleteArchiveGroup(ctx context.Context, id string) error {
+	if id == domain.TrashArchiveGroupID {
+		return domain.ErrArchiveTrashProtected
+	}
 	if id == domain.DefaultArchiveGroupID {
 		return domain.ErrDeleteDefaultArchiveGroup
 	}
