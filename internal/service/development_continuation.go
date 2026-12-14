@@ -16,7 +16,7 @@ const maxDevelopmentContinuations = 10
 const maxDevelopmentIdleTurns = 2
 
 const legacyDevelopmentContinuationPrompt = "继续完成已审核方案。上一轮提前结束了，请从现有代码和执行结果接着做，立即实现下一个可执行的步骤并验证。还有可执行的工作时继续调用工具，不要只汇报剩余事项。只有存在明确且无法自行解决的阻塞时才结束并发出 development_blocked。"
-const developmentContinuationPrompt = "继续已审核的开发任务。直接执行最近检查点中的下一项；保留已有改动。只读取修改该项所需的文件，然后在本轮用工具实际修改代码并做针对性验证。已完成的项目指令、工作树和差异检查无需从头重复，除非发现它们已变化。不要以新的排查清单或准备下轮编码作为本轮结束理由。一个子项有阻塞时先做其他可执行项；只有没有任何可执行项时，才报告明确阻塞并发出 development_blocked。"
+const developmentContinuationPrompt = "继续已审核的开发任务。直接执行最近检查点中的下一项；保留已有改动。只读取修改该项所需的文件，然后在本轮用工具实际修改代码并做针对性验证。已完成的项目指令、工作树和差异检查无需从头重复，除非发现它们已变化。不要以新的排查清单或准备下轮编码作为本轮结束理由。一个子项有阻塞时先做其他可执行项；只有没有任何可执行项时，才报告明确阻塞并发出 development_blocked。提交 development_complete 时，先检查 Git diff 和状态，并在 changes 中逐项列出本次所有新增、修改和删除文件的准确工作区相对路径及改动摘要。该清单用于后续发布，必须非空且覆盖本次任务的全部实际改动文件。"
 
 const developmentRevisionPrompt = "根据刚收到的审核意见继续开发。以用户原话为准，审核意见中明确变更的要求优先于旧方案。立即修改并验证，完成后发出 development_complete，返回结果审核。"
 
@@ -27,6 +27,7 @@ func developmentPrompt(task domain.Task, message string) string {
 	}
 	var state strings.Builder
 	state.WriteString(splitScope(task))
+	state.WriteString("\nA release file manifest is required: inspect Git diff and status before completing. The development_complete changes list must be non-empty; an empty changes list is rejected. Include every file changed for this task with its exact workspace-relative path and a summary, including added and deleted files.\n")
 	fmt.Fprintf(&state, "\nTask context (verify against the working tree):\nRequirement: %s\nApproved plan:\n%s", task.Description, plan)
 	if repair, ok := task.Result["deploymentRepairInstructions"].(string); ok && repair != "" {
 		fmt.Fprintf(&state, "\nCurrent development scope is limited to repairing the failed deployment. Follow the user's approved repair instructions:\n%s\n", repair)

@@ -157,24 +157,29 @@ func TestDevelopmentCompletionUsesActualAPIChange(t *testing.T) {
 	for _, scenario := range []struct {
 		name      string
 		field     string
+		changes   string
 		planned   bool
 		wantAPI   bool
 		wantPhase string
 	}{
-		{"missing", "", false, false, "development"},
-		{"null", `,"apiChange":null`, false, false, "development"},
-		{"changed", `,"apiChange":true`, false, true, "dev_review"},
-		{"unchanged", `,"apiChange":false`, true, false, "dev_review"},
+		{"missing apiChange", "", "", false, false, "development"},
+		{"null apiChange", `,"apiChange":null`, "", false, false, "development"},
+		{"missing changes", `,"apiChange":true`, "", false, false, "development"},
+		{"changed", `,"apiChange":true`, `,"changes":[{"file":"workflow.go","summary":"更新流程"}]`, false, true, "dev_review"},
+		{"unchanged", `,"apiChange":false`, `,"changes":[{"file":"workflow.go","summary":"更新流程"}]`, true, false, "dev_review"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			task := &domain.Task{ID: "task", Phase: "development", Status: "running", Result: map[string]any{"apiChange": scenario.planned}}
 			store := &recoveryStore{statuses: map[string]string{}, task: task}
 			New(store).handleTurn(task.ID, codex.TurnResult{
 				Phase: "development", Status: "completed",
-				Text: "开发结果\nWORKFLOW_EVENT: " + `{"type":"development_complete","summary":"开发完成"` + scenario.field + "}",
+				Text: "开发结果\nWORKFLOW_EVENT: " + `{"type":"development_complete","summary":"开发完成"` + scenario.field + scenario.changes + "}",
 			})
 			if task.Phase != scenario.wantPhase || task.Result["apiChange"] != scenario.wantAPI {
 				t.Fatalf("phase=%q apiChange=%v, want %q and %v", task.Phase, task.Result["apiChange"], scenario.wantPhase, scenario.wantAPI)
+			}
+			if scenario.wantPhase == "dev_review" && len(releaseValue[[]change](task.Result["releaseChanges"])) != 1 {
+				t.Fatalf("completion lost its release file manifest: %+v", task.Result["releaseChanges"])
 			}
 		})
 	}

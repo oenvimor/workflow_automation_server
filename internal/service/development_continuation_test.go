@@ -128,7 +128,7 @@ func TestDevelopmentCheckpointPersistsAndFeedsResume(t *testing.T) {
 	}
 	task.Result = store.result
 	prompt := developmentPrompt(task, "继续")
-	for _, want := range []string{task.Description, "Add endpoint and tests", "Handler implemented", "Add handler tests", "go test ./internal/handler passed"} {
+	for _, want := range []string{task.Description, "Add endpoint and tests", "Handler implemented", "Add handler tests", "go test ./internal/handler passed", "release file manifest", "changes list is rejected"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("resume prompt is missing %q", want)
 		}
