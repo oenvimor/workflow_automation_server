@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"workflow-automation/internal/codex"
 	"workflow-automation/internal/domain"
@@ -291,10 +292,14 @@ func (w *Workflow) completeSplitItem(ctx context.Context, task domain.Task, resu
 	if err := verifySQLMigration(task.RepositoryPath, result); err != nil {
 		return err
 	}
-	result, phase, status, err := advanceSplitResult(task, result, expected)
+	nextResult, phase, status, err := advanceSplitResult(task, copyMap(result), expected)
 	if err != nil {
 		return err
 	}
+	if err := w.commitSplitItem(ctx, task, result); err != nil {
+		return err
+	}
+	result = nextResult
 	if err = w.repo.TransitionSplitTask(ctx, task, phase, status, result); err != nil {
 		return err
 	}
@@ -308,6 +313,75 @@ func (w *Workflow) completeSplitItem(ctx context.Context, task domain.Task, resu
 		return w.startSplitItem(ctx, task, options, run)
 	}
 	w.conversationStreams.publish(task.ID, ConversationUpdate{Type: "task_updated"})
+	return nil
+}
+
+// Each accepted split item gets its own local commit before the next item starts.
+// This intentionally does not run any of the normal release push/merge/deploy steps.
+func (w *Workflow) commitSplitItem(ctx context.Context, task domain.Task, result map[string]any) error {
+	task.Result = copyMap(result)
+	split := taskSplit(task)
+	if split.State != "executing" || split.Current < 0 || split.Current >= len(split.Items) {
+		return errors.New("当前子需求状态已变化，无法提交本轮代码")
+	}
+	repos, err := w.releaseRepositories(ctx, task)
+	if err != nil {
+		return err
+	}
+	branches := splitDevelopmentBranches(task, split.Repositories)
+	for _, repo := range repos {
+		root, err := w.resolveGitRepository(ctx, task.ID, repo.Path)
+		if err != nil {
+			return err
+		}
+		lock, _ := gitOperationLocks.LoadOrStore(root, &sync.Mutex{})
+		mutex := lock.(*sync.Mutex)
+		mutex.Lock()
+		funcErr := func() error {
+			defer mutex.Unlock()
+			branch, err := gitReleaseValue(ctx, root, "branch", "--show-current")
+			if err != nil || branch == "" || branch != branches[repo.Path] {
+				return fmt.Errorf("仓库 %s 不在本任务的开发分支，无法提交当前子需求", repo.Path)
+			}
+			allowed := make(map[string]bool, len(repo.Files))
+			for _, path := range repo.Files {
+				allowed[path] = true
+			}
+			status, err := git(ctx, root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
+			if err != nil {
+				return fmt.Errorf("无法读取仓库 %s 的工作区状态", repo.Path)
+			}
+			var selected []string
+			for _, entry := range splitGitPaths(status) {
+				if len(entry) < 4 || !allowed[entry[3:]] {
+					continue
+				}
+				path := entry[3:]
+				if entry[:2] == "??" {
+					if _, err := git(ctx, root, "--literal-pathspecs", "add", "--", path); err != nil {
+						return fmt.Errorf("无法暂存当前子需求文件 %s", path)
+					}
+				}
+				selected = append(selected, path)
+			}
+			if len(selected) == 0 {
+				return fmt.Errorf("仓库 %s 中没有检测到当前子需求的未提交改动", repo.Path)
+			}
+			scope := append([]string{"HEAD", "--"}, selected...)
+			message, err := releaseCommitMessage(ctx, root, scope, task.Result)
+			if err != nil {
+				return err
+			}
+			args := append([]string{"--literal-pathspecs", "commit", "--only", "-m", message, "--"}, selected...)
+			if _, err := git(ctx, root, args...); err != nil {
+				return fmt.Errorf("仓库 %s 提交当前子需求失败，请检查 Git 状态和提交钩子", repo.Path)
+			}
+			return nil
+		}()
+		if funcErr != nil {
+			return funcErr
+		}
+	}
 	return nil
 }
 

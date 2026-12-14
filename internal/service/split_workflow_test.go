@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -116,12 +118,23 @@ func (s *splitApprovalStore) TransitionSplitTask(_ context.Context, _ domain.Tas
 }
 
 func TestSplitRiskApprovalAndReleaseGuards(t *testing.T) {
+	repo := t.TempDir()
+	gitTestInit(t, repo, true)
+	gitTestRun(t, repo, "switch", "-c", "feat-split")
+	if err := os.WriteFile(filepath.Join(repo, "child.txt"), []byte("child change\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	codexBin := filepath.Join(t.TempDir(), "codex")
+	if err := os.WriteFile(codexBin, []byte("#!/bin/sh\nprintf '提交拆分子需求实现\\n'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_BIN", codexBin)
 	split := sampleSplit()
 	split.Current = 1
 	split.Items[0].Review = map[string]any{"approvedPlan": "第一项"}
 	store := &splitApprovalStore{task: domain.Task{
-		ID: "task", Phase: "risk_review", Status: "waiting_user",
-		Result: map[string]any{splitKey: split, "approvedPlan": "第二项"},
+		ID: "task", RepositoryPath: repo, Phase: "risk_review", Status: "waiting_user",
+		Result: map[string]any{splitKey: split, "developmentBranch": "feat-split", "approvedPlan": "第二项", "changes": []change{{File: "child.txt"}}},
 	}}
 	workflow := New(store)
 	ctx := context.Background()
@@ -144,6 +157,9 @@ func TestSplitRiskApprovalAndReleaseGuards(t *testing.T) {
 	}
 	if store.transitions != 1 || store.task.Phase != "release" || taskSplit(store.task).State != "ready_to_release" {
 		t.Fatalf("expected exactly one transition to release approval: %+v", store.task)
+	}
+	if subject := strings.TrimSpace(gitTestRun(t, repo, "log", "-1", "--format=%s")); subject != "提交拆分子需求实现" {
+		t.Fatalf("approval advanced without committing the current child: subject=%q", subject)
 	}
 	if err := workflow.Approve(ctx, "task", confirm, codex.TurnOptions{}); err == nil {
 		t.Fatal("repeat risk approval triggered release")
