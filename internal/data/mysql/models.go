@@ -46,6 +46,15 @@ type eventRecord struct {
 
 func (eventRecord) TableName() string { return "workflow_events" }
 
+type sessionLockRecord struct {
+	TaskID      string    `gorm:"type:char(36);primaryKey"`
+	Environment string    `gorm:"type:varchar(24);not null"`
+	ExpiresAt   time.Time `gorm:"type:datetime(3);not null;index:idx_session_locks_expires"`
+	UpdatedAt   time.Time `gorm:"type:datetime(3);not null"`
+}
+
+func (sessionLockRecord) TableName() string { return "workflow_session_locks" }
+
 type migrationRecord struct {
 	Version   int       `gorm:"primaryKey;autoIncrement:false"`
 	AppliedAt time.Time `gorm:"type:datetime(3);not null"`

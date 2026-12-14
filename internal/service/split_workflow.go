@@ -90,9 +90,61 @@ func taskPlanPrompt(task domain.Task, request string) string {
 - 风险与验收：给出实际适用的边界、兼容性或回归风险，并写明场景、预期结果和可验证的判定条件。避免笼统写“测试通过”。
 不要修改代码。用户要求调整时，重新提交完整清单。可见回复和结构化清单应提供同样的具体信息。最后的 plan_ready 事件包含 "splitItems":[{"title":"标题","analysis":"原实现及缺口","targetBehavior":"交付后的目标行为","splitReason":"为什么这部分应单独拆分","scope":"影响范围与排除范围","steps":["新增接口：是或否，若是写明方法、路径与用途","新增数据库表：是或否，若是写明表名与用途","新增数据库字段：是或否，若是写明所属表、字段名与用途","串联与验证步骤"],"risks":["实际风险与处理方式"],"acceptance":"具体场景及预期"}]（2 至 20 项），以及总需求会修改的所有 Git 仓库目录 "repositories"。等待用户审核拆分。` + "\n\n" + request
 	} else {
+		split := taskSplit(task)
 		request = splitScope(task) + request
+		if split.State == "executing" {
+			request += `\n\n本轮是子需求方案审核或修改后的重新提交。最后的 plan_ready 事件必须包含 splitItems 数组，且恰好一项，即当前子需求的完整最新记录。根据本次方案同步 title、analysis、targetBehavior、splitReason、scope、steps、risks、acceptance；未变化的字段沿用原值。不得改写其他子需求、全局分析或已批准仓库范围。格式："splitItems":[{"title":"...","analysis":"...","targetBehavior":"...","splitReason":"...","scope":"...","steps":["..."],"risks":["..."],"acceptance":"..."}]`
+		}
 	}
 	return workflowPrompt("plan", request)
+}
+
+func revisedSplitItem(split splitWorkflow, proposed []splitItem) (splitWorkflow, error) {
+	if split.State != "executing" || split.Current < 0 || split.Current >= len(split.Items) {
+		return split, errors.New("当前没有可更新的审核中子需求")
+	}
+	if len(proposed) != 1 {
+		return split, errors.New("子需求方案更新必须且只能提供当前子需求的完整记录")
+	}
+	item := proposed[0]
+	item.Title = strings.TrimSpace(item.Title)
+	item.Analysis = strings.TrimSpace(item.Analysis)
+	item.TargetBehavior = strings.TrimSpace(item.TargetBehavior)
+	item.SplitReason = strings.TrimSpace(item.SplitReason)
+	item.Scope = strings.TrimSpace(item.Scope)
+	item.Acceptance = strings.TrimSpace(item.Acceptance)
+	for i, step := range item.Steps {
+		item.Steps[i] = strings.TrimSpace(step)
+	}
+	for i, risk := range item.Risks {
+		item.Risks[i] = strings.TrimSpace(risk)
+	}
+	steps := item.Steps[:0]
+	for _, step := range item.Steps {
+		if step != "" {
+			steps = append(steps, step)
+		}
+	}
+	item.Steps = steps
+	risks := item.Risks[:0]
+	for _, risk := range item.Risks {
+		if risk != "" {
+			risks = append(risks, risk)
+		}
+	}
+	item.Risks = risks
+	if item.Title == "" || item.Analysis == "" || item.TargetBehavior == "" || item.SplitReason == "" || item.Scope == "" || item.Acceptance == "" || len(item.Steps) == 0 {
+		return split, errors.New("更新后的子需求必须完整写明标题、原实现、目标行为、拆分原因、范围、实现步骤和验收标准")
+	}
+	for i, other := range split.Items {
+		if i != split.Current && strings.EqualFold(strings.TrimSpace(other.Title), item.Title) {
+			return split, errors.New("子需求标题不能与其他子需求重复")
+		}
+	}
+	item.Review = nil
+	split.Items = append([]splitItem(nil), split.Items...)
+	split.Items[split.Current] = item
+	return split, nil
 }
 
 func validateSplitProposal(event workflowEvent) ([]splitItem, error) {
@@ -448,6 +500,9 @@ func (w *Workflow) confirmSplitRelease(ctx context.Context, id string) error {
 	defer run.mu.Unlock()
 	task, err := w.repo.GetTask(ctx, id)
 	if err != nil {
+		return err
+	}
+	if err := w.ensureSessionAvailable(ctx, task); err != nil {
 		return err
 	}
 	split := taskSplit(task)

@@ -3,6 +3,7 @@ package data
 import (
 	"context"
 	"encoding/json"
+	"time"
 	"workflow-automation/internal/domain"
 )
 
@@ -42,4 +43,12 @@ type WorkflowStore interface {
 	CompleteApproval(context.Context, string, string, string, string, string, string, ...map[string]any) error
 	UpdateResult(context.Context, string, map[string]any) error
 	SaveMissingApifoxOverview(context.Context, string, int, string, json.RawMessage) error
+}
+
+// SessionLockStore is implemented by stores that coordinate task conversations across environments.
+type SessionLockStore interface {
+	AcquireSessionLock(context.Context, string, string, time.Time) (string, bool, error)
+	RenewSessionLock(context.Context, string, string, time.Time) error
+	ReleaseSessionLock(context.Context, string, string) error
+	GetSessionLock(context.Context, string, time.Time) (domain.SessionLock, bool, error)
 }

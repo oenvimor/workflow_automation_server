@@ -9,23 +9,24 @@ import (
 
 // ConversationUpdate carries one assistant turn update to an open workbench session.
 type ConversationUpdate struct {
-	Failure        string                  `json:"failure,omitempty"`
-	Activities     []codex.Activity        `json:"activities,omitempty"`
-	Reconnect      *codex.Reconnect        `json:"reconnect,omitempty"`
-	StartedAt      *time.Time              `json:"startedAt,omitempty"`
-	FinalText      *string                 `json:"finalText,omitempty"`
-	CreatedAt      *time.Time              `json:"createdAt,omitempty"`
-	RequestID      string                  `json:"-"`
-	Restarting     bool                    `json:"restarting"`
-	Steps          []codex.Step            `json:"steps,omitempty"`
-	Step           *codex.Step             `json:"step,omitempty"`
-	Status         string                  `json:"status,omitempty"`
-	Type           string                  `json:"type"`
-	Text           string                  `json:"text,omitempty"`
-	FinalAnswer    bool                    `json:"finalAnswer,omitempty"`
-	CommentaryDone bool                    `json:"commentaryDone,omitempty"`
-	Completed      bool                    `json:"completed,omitempty"`
-	UserInput      *codex.UserInputRequest `json:"userInput,omitempty"`
+	Failure            string                  `json:"failure,omitempty"`
+	Activities         []codex.Activity        `json:"activities,omitempty"`
+	Reconnect          *codex.Reconnect        `json:"reconnect,omitempty"`
+	StartedAt          *time.Time              `json:"startedAt,omitempty"`
+	FinalText          *string                 `json:"finalText,omitempty"`
+	CreatedAt          *time.Time              `json:"createdAt,omitempty"`
+	RequestID          string                  `json:"-"`
+	Restarting         bool                    `json:"restarting"`
+	SessionEnvironment string                  `json:"sessionEnvironment,omitempty"`
+	Steps              []codex.Step            `json:"steps,omitempty"`
+	Step               *codex.Step             `json:"step,omitempty"`
+	Status             string                  `json:"status,omitempty"`
+	Type               string                  `json:"type"`
+	Text               string                  `json:"text,omitempty"`
+	FinalAnswer        bool                    `json:"finalAnswer,omitempty"`
+	CommentaryDone     bool                    `json:"commentaryDone,omitempty"`
+	Completed          bool                    `json:"completed,omitempty"`
+	UserInput          *codex.UserInputRequest `json:"userInput,omitempty"`
 }
 
 type conversationHub struct {
@@ -282,6 +283,12 @@ func (h *conversationHub) subscribe(taskID string) ([]ConversationUpdate, <-chan
 		h.mu.Unlock()
 	}
 	return replay, subscriber, cancel
+}
+
+func (h *conversationHub) subscriberCount(taskID string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.state(taskID).subscribers)
 }
 
 func (h *conversationHub) state(taskID string) *conversationState {

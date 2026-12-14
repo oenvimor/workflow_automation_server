@@ -21,6 +21,9 @@ func (w *Workflow) controlPhase(ctx context.Context, id string, action domain.Ap
 	if err != nil {
 		return err
 	}
+	if err := w.ensureSessionAvailable(ctx, task); err != nil {
+		return err
+	}
 	if action.ExpectedPhase != task.Phase || task.ArchivedAt != nil || task.Status == "archived" ||
 		task.Status == "running" || task.Status == "persistence_error" || codex.IsActive(task.CodexThreadID) {
 		return errors.New("当前阶段正在执行或已变化，请刷新后再操作")

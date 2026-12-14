@@ -26,6 +26,9 @@ func (w *Workflow) AnswerUserInput(ctx context.Context, taskID, requestID string
 	if err != nil {
 		return err
 	}
+	if err := w.ensureSessionAvailable(ctx, task); err != nil {
+		return err
+	}
 	if task.CodexThreadID == "" {
 		return errors.New("任务没有可继续的 Codex 会话")
 	}

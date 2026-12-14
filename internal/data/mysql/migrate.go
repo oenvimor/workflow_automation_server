@@ -20,6 +20,7 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		&taskRecord{},
 		&approvalRecord{},
 		&eventRecord{},
+		&sessionLockRecord{},
 		&archiveGroupRecord{},
 	); err != nil {
 		return err

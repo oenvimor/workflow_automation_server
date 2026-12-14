@@ -139,6 +139,9 @@ func (w *Workflow) SQLMigrationPreview(ctx context.Context, id string) (SQLMigra
 	if err != nil {
 		return SQLMigrationPreview{}, err
 	}
+	if err := w.ensureSessionAvailable(ctx, task); err != nil {
+		return SQLMigrationPreview{}, err
+	}
 	if !canReviewSQLMigration(task) {
 		return SQLMigrationPreview{}, errors.New("请等待当前审核回合结束后查看 SQL 迁移")
 	}
@@ -175,6 +178,9 @@ func (w *Workflow) confirmSQLMigration(ctx context.Context, id, expectedDigest s
 	defer run.mu.Unlock()
 	task, err := w.repo.GetTask(ctx, id)
 	if err != nil {
+		return err
+	}
+	if err := w.ensureSessionAvailable(ctx, task); err != nil {
 		return err
 	}
 	if !canReviewSQLMigration(task) {

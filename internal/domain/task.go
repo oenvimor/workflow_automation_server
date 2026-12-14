@@ -17,7 +17,18 @@ var (
 	ErrArchiveGroupNotFound      = errors.New("归档分组不存在")
 	ErrArchiveGroupDepth         = errors.New("归档分组最多支持两级")
 	ErrArchiveGroupNameExists    = errors.New("同级已有同名归档分组")
+	ErrSessionOccupied           = errors.New("workflow session is occupied by another environment")
 )
+
+type SessionOccupiedError struct {
+	Environment string
+}
+
+func (e *SessionOccupiedError) Error() string {
+	return ErrSessionOccupied.Error() + ": " + e.Environment
+}
+
+func (e *SessionOccupiedError) Is(target error) bool { return target == ErrSessionOccupied }
 
 type ArchiveGroup struct {
 	ID       string `json:"id"`
@@ -42,6 +53,10 @@ type Event struct {
 	Message   string    `json:"message"`
 	CreatedAt time.Time `json:"createdAt"`
 }
+type SessionLock struct {
+	Environment string    `json:"environment"`
+	ExpiresAt   time.Time `json:"expiresAt"`
+}
 type Risk struct {
 	ID         string `json:"id"`
 	Category   string `json:"category"`
@@ -62,6 +77,8 @@ type Task struct {
 	Status                 string             `json:"status"`
 	CodexThreadID          string             `json:"codexThreadId,omitempty"`
 	CodexActive            bool               `json:"codexActive"`
+	SessionOccupied        bool               `json:"sessionOccupied"`
+	SessionEnvironment     string             `json:"sessionEnvironment,omitempty"`
 	Result                 map[string]any     `json:"result"`
 	DeploymentFailure      *DeploymentFailure `json:"deploymentFailure,omitempty"`
 	Approval               *Approval          `json:"approval,omitempty"`

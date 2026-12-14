@@ -189,6 +189,8 @@ func (c *Workflow) ConversationEvents(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeError(w, 404, "not_found", "任务不存在")
+		} else if errors.Is(err, domain.ErrSessionOccupied) {
+			writeError(w, http.StatusConflict, "session_occupied", "已有会话占用，请退出其他会话后继续")
 		} else {
 			writeError(w, 500, "conversation_stream_error", err.Error())
 		}
@@ -234,6 +236,10 @@ func (c *Workflow) ConversationEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-heartbeat.C:
+			if err := c.service.RefreshConversationSession(r.Context(), taskID); err != nil {
+				writeUpdate(service.ConversationUpdate{Type: "session_occupied"})
+				return
+			}
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
 				return
 			}
@@ -274,7 +280,11 @@ func (c *Workflow) SendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := c.service.Send(r.Context(), req.TaskID, req.Message, req.TurnOptions); err != nil {
 		removeMessageImages(req.TurnOptions.ImagePaths)
-		writeError(w, 409, "codex_error", err.Error())
+		if errors.Is(err, domain.ErrSessionOccupied) {
+			writeError(w, http.StatusConflict, "session_occupied", "已有会话占用，请退出其他会话后继续")
+		} else {
+			writeError(w, 409, "codex_error", err.Error())
+		}
 		return
 	}
 	response := map[string]any{"accepted": true}
@@ -382,7 +392,11 @@ func (c *Workflow) Approval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := c.service.Approve(r.Context(), req.TaskID, req.ApprovalAction, req.TurnOptions); err != nil {
-		writeError(w, 409, "approval_error", err.Error())
+		if errors.Is(err, domain.ErrSessionOccupied) {
+			writeError(w, http.StatusConflict, "session_occupied", "已有会话占用，请退出其他会话后继续")
+		} else {
+			writeError(w, 409, "approval_error", err.Error())
+		}
 		return
 	}
 	writeJSON(w, 200, map[string]string{"status": "updated"})

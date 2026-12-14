@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -46,6 +47,12 @@ func (w *Workflow) RecoverPausedTasks(ctx context.Context) error {
 		return err
 	}
 	for _, task := range tasks {
+		if store, ok := w.repo.(data.SessionLockStore); !ok {
+		} else if lock, exists, lockErr := store.GetSessionLock(ctx, task.ID, time.Now().UTC()); lockErr != nil {
+			return lockErr
+		} else if exists && lock.Environment == workbenchEnvironment() {
+			continue
+		}
 		if task.Result["sqlMigrationInProgress"] != nil && task.ArchivedAt == nil &&
 			!codex.IsActive(task.CodexThreadID) {
 			result := copyMap(task.Result)
@@ -345,6 +352,9 @@ func (w *Workflow) Stop(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	if err := w.ensureSessionAvailable(ctx, task); err != nil {
+		return err
+	}
 	if task.Phase == "development" && run.remaining > 0 && !codex.IsActive(task.CodexThreadID) {
 		run.remaining = 0
 		return w.repo.SetStatus(ctx, id, "paused")
@@ -359,6 +369,9 @@ func (w *Workflow) ReleaseSessionLock(ctx context.Context, id string) error {
 	defer run.mu.Unlock()
 	task, err := w.repo.GetTask(ctx, id)
 	if err != nil {
+		return err
+	}
+	if err := w.ensureSessionAvailable(ctx, task); err != nil {
 		return err
 	}
 	if task.CodexThreadID == "" {
@@ -400,11 +413,17 @@ func (w *Workflow) List(ctx context.Context) ([]domain.Task, error) {
 	tasks, err := w.repo.ListTasks(ctx)
 	for i := range tasks {
 		tasks[i] = withExecutionState(tasks[i])
+		if occupancyErr := w.applySessionOccupancy(ctx, &tasks[i]); occupancyErr != nil && err == nil {
+			err = occupancyErr
+		}
 	}
 	return tasks, err
 }
 func (w *Workflow) Get(ctx context.Context, id string) (domain.Task, error) {
 	task, err := w.repo.GetTask(ctx, id)
+	if err != nil {
+		return domain.Task{}, err
+	}
 	task.DeploymentFailure = deploymentFailure(task)
 	if (task.Phase == "release" || task.Phase == "done") && task.Result["deploymentLogID"] == nil {
 		steps := releaseStepsFrom(task.Result["releaseSteps"])
@@ -420,7 +439,11 @@ func (w *Workflow) Get(ctx context.Context, id string) (domain.Task, error) {
 		verifySQLMigration(task.RepositoryPath, task.Result) != nil {
 		delete(task.Result, "sqlMigrationApplied")
 	}
-	return withExecutionState(task), err
+	task = withExecutionState(task)
+	if err := w.applySessionOccupancy(ctx, &task); err != nil {
+		return domain.Task{}, err
+	}
+	return task, nil
 }
 
 func (w *Workflow) advanceAcceptedDevelopment(ctx context.Context, task domain.Task, options codex.TurnOptions, run *developmentRun) error {
@@ -464,11 +487,25 @@ func (w *Workflow) SubscribeConversation(ctx context.Context, id string) ([]Conv
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if err := w.acquireConversationSession(ctx, id); err != nil {
+		return nil, nil, nil, err
+	}
 	replay, updates, cancel := w.conversationStreams.subscribe(id)
 	if len(replay) > 0 {
 		replay[0].Completed = !codex.IsActive(task.CodexThreadID)
 	}
-	return replay, updates, cancel, nil
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			cancel()
+			if w.conversationStreams.subscriberCount(id) == 0 {
+				releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer releaseCancel()
+				_ = w.releaseConversationSession(releaseCtx, id)
+			}
+		})
+	}
+	return replay, updates, release, nil
 }
 
 // SetArchived changes the workbench status without signaling Codex or interrupting its process.
@@ -476,7 +513,11 @@ func (w *Workflow) SetArchived(ctx context.Context, id string, archived bool, gr
 	run := w.conversationStreams.developmentRun(id)
 	run.mu.Lock()
 	defer run.mu.Unlock()
-	if _, err := w.repo.GetTask(ctx, id); err != nil {
+	task, err := w.repo.GetTask(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := w.ensureSessionAvailable(ctx, task); err != nil {
 		return err
 	}
 	if groupID == "" {
@@ -508,6 +549,9 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 	defer run.mu.Unlock()
 	task, err := w.repo.GetTask(ctx, id)
 	if err != nil {
+		return err
+	}
+	if err := w.ensureSessionAvailable(ctx, task); err != nil {
 		return err
 	}
 	if task.Status == "archived" {
@@ -601,6 +645,9 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 func (w *Workflow) Approve(ctx context.Context, id string, action domain.ApprovalAction, options codex.TurnOptions) error {
 	task, err := w.repo.GetTask(ctx, id)
 	if err != nil {
+		return err
+	}
+	if err := w.ensureSessionAvailable(ctx, task); err != nil {
 		return err
 	}
 	action.Action = strings.TrimSpace(action.Action)
@@ -1350,6 +1397,12 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 				_ = w.repo.AppendEvent(ctx, taskID, "error", err.Error())
 				return
 			}
+		} else if taskSplit(task).State == "executing" {
+			if _, err := revisedSplitItem(taskSplit(task), event.SplitItems); err != nil {
+				_ = w.repo.SetStatus(ctx, taskID, "waiting_user")
+				_ = w.repo.AppendEvent(ctx, taskID, "error", err.Error())
+				return
+			}
 		}
 		if err = w.savePlanForReview(ctx, task, event, planText); err != nil {
 			_ = w.repo.AppendEvent(ctx, taskID, "error", "创建方案审批记录失败："+err.Error())
@@ -1534,13 +1587,21 @@ func (w *Workflow) savePlanForReview(ctx context.Context, task domain.Task, even
 			return err
 		}
 		result[splitKey] = splitWorkflow{State: "review", Items: items, Repositories: event.Repositories, GlobalAnalysis: strings.TrimSpace(event.GlobalAnalysis)}
+	} else if split := taskSplit(task); split.State == "executing" {
+		updated, err := revisedSplitItem(split, event.SplitItems)
+		if err != nil {
+			return err
+		}
+		result[splitKey] = updated
 	}
 	delete(result, "planOutputRetry")
 	delete(result, "pendingPlanRevision")
 	result["summary"] = plan
-	delete(result, "planRepositories")
-	if event.Repositories != nil {
-		result["planRepositories"] = event.Repositories
+	if taskSplit(task).State != "executing" {
+		delete(result, "planRepositories")
+		if event.Repositories != nil {
+			result["planRepositories"] = event.Repositories
+		}
 	}
 	if event.APIChange != nil {
 		result["apiChange"] = *event.APIChange
