@@ -185,6 +185,25 @@ func TestDevelopmentCompletionUsesActualAPIChange(t *testing.T) {
 	}
 }
 
+func TestNoChangeSplitDevelopmentCanEnterReviewWhenRepositoryIsClean(t *testing.T) {
+	repo := t.TempDir()
+	gitTestInit(t, repo, true)
+	gitTestRun(t, repo, "switch", "-c", "feat-split")
+	split := sampleSplit()
+	task := &domain.Task{
+		ID: "task", RepositoryPath: repo, Phase: "development", Status: "running",
+		Result: map[string]any{splitKey: split, "developmentBranch": "feat-split"},
+	}
+	store := &recoveryStore{statuses: map[string]string{}, task: task}
+	New(store).handleTurn(task.ID, codex.TurnResult{
+		Phase: "development", Status: "completed",
+		Text: "本项复用现有实现，无代码改动。\nWORKFLOW_EVENT: {\"type\":\"development_complete\",\"summary\":\"本项无需修改\",\"apiChange\":false,\"changes\":[]}",
+	})
+	if task.Phase != "dev_review" || len(releaseValue[[]change](task.Result["changes"])) != 0 {
+		t.Fatalf("clean no-change split item should enter review with an empty manifest: phase=%q changes=%v", task.Phase, task.Result["changes"])
+	}
+}
+
 func TestTerminatedApifoxReleaseCanBeRetried(t *testing.T) {
 	for _, trigger := range []string{"startup", "process exit", "interrupted turn"} {
 		t.Run(trigger, func(t *testing.T) {

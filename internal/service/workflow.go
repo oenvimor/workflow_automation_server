@@ -1411,9 +1411,11 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 			return
 		}
 		if len(event.Changes) == 0 {
-			_ = w.repo.AppendEvent(ctx, taskID, "system", "Development result is missing the release file manifest; inspect the Git diff and resubmit the complete changed file list.")
-			w.continueDevelopment(ctx, task, run)
-			return
+			if taskSplit(task).State != "executing" || w.verifySplitNoChanges(ctx, task) != nil {
+				_ = w.repo.AppendEvent(ctx, taskID, "system", "Development result is missing the release file manifest; inspect the Git diff and resubmit the complete changed file list.")
+				w.continueDevelopment(ctx, task, run)
+				return
+			}
 		}
 		result := copyMap(task.Result)
 		run.remaining = 0

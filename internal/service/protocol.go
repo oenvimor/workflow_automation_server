@@ -57,7 +57,7 @@ type functionSummary struct {
 
 const developmentReportFields = `Write the report in Chinese. Add "why" explaining the design tradeoff, "reviewFocus":[{"file":"relative path with optional :line","summary":"what to look at and why"}], and "newFunctions":[{"name":"function name","file":"relative path","purpose":"responsibility, callers and important behavior"}]. List only functions actually added, and use an empty array when there are none. Use Chinese for newly written or revised source comments. `
 
-const developmentChangesField = `Before submitting a completion event, inspect the current Git diff and status. Include "changes":[{"file":"exact workspace-relative path","summary":"what changed"}] with every file changed for this task, including added and deleted files. Do not omit this release manifest; a completion event with an empty changes list is rejected. `
+const developmentChangesField = `Before submitting a completion event, inspect the current Git diff and status. Include "changes":[{"file":"exact workspace-relative path","summary":"what changed"}] with every file changed for this task, including added and deleted files. A split child may use an empty changes list only when its approved scope requires no code changes and all approved repositories are clean; otherwise an empty list is rejected. `
 
 const releaseAPIChangeField = `Always include the boolean "apiChange" in the completion event. Set it to true if the pending release as a whole changes any API contract that requires Apifox updates, including request or response field changes on existing routes. Set it to false only after verifying the pending release has no such changes. Base this on the implemented changes, not only the approved plan or latest revision. `
 

@@ -316,6 +316,44 @@ func (w *Workflow) completeSplitItem(ctx context.Context, task domain.Task, resu
 	return nil
 }
 
+// A reviewed split item may legitimately reuse existing behavior without changing files.
+// Accept an empty manifest only when every approved repository is on the task branch and clean.
+func (w *Workflow) verifySplitNoChanges(ctx context.Context, task domain.Task) error {
+	split := taskSplit(task)
+	if split.State != "executing" || len(split.Repositories) == 0 {
+		return errors.New("split task is missing its approved repository scope")
+	}
+	branches := splitDevelopmentBranches(task, split.Repositories)
+	for _, selector := range split.Repositories {
+		root, err := w.resolveGitRepository(ctx, task.ID, selector)
+		if err != nil {
+			return err
+		}
+		lock, _ := gitOperationLocks.LoadOrStore(root, &sync.Mutex{})
+		mutex := lock.(*sync.Mutex)
+		mutex.Lock()
+		funcErr := func() error {
+			defer mutex.Unlock()
+			branch, err := gitReleaseValue(ctx, root, "branch", "--show-current")
+			if err != nil || branch == "" || branch != branches[selector] {
+				return fmt.Errorf("repository %s is not on the approved task branch", selector)
+			}
+			status, err := git(ctx, root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
+			if err != nil {
+				return fmt.Errorf("cannot inspect repository %s before approving a no-change split item", selector)
+			}
+			if len(status) != 0 {
+				return fmt.Errorf("split item has unreported working-tree changes in repository %s", selector)
+			}
+			return nil
+		}()
+		if funcErr != nil {
+			return funcErr
+		}
+	}
+	return nil
+}
+
 // Each accepted split item gets its own local commit before the next item starts.
 // This intentionally does not run any of the normal release push/merge/deploy steps.
 func (w *Workflow) commitSplitItem(ctx context.Context, task domain.Task, result map[string]any) error {
@@ -323,6 +361,9 @@ func (w *Workflow) commitSplitItem(ctx context.Context, task domain.Task, result
 	split := taskSplit(task)
 	if split.State != "executing" || split.Current < 0 || split.Current >= len(split.Items) {
 		return errors.New("当前子需求状态已变化，无法提交本轮代码")
+	}
+	if len(releaseValue[[]change](task.Result["releaseChanges"])) == 0 && len(releaseValue[[]change](task.Result["changes"])) == 0 {
+		return w.verifySplitNoChanges(ctx, task)
 	}
 	repos, err := w.releaseRepositories(ctx, task)
 	if err != nil {

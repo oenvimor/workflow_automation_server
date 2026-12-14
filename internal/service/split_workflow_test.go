@@ -166,6 +166,58 @@ func TestSplitRiskApprovalAndReleaseGuards(t *testing.T) {
 	}
 }
 
+func TestSplitNoChangeChildCanAdvanceOnlyWithCleanRepositories(t *testing.T) {
+	for _, dirty := range []bool{false, true} {
+		t.Run(map[bool]string{false: "clean", true: "unreported changes"}[dirty], func(t *testing.T) {
+			repo := t.TempDir()
+			gitTestInit(t, repo, true)
+			gitTestRun(t, repo, "switch", "-c", "feat-split")
+			if err := os.WriteFile(filepath.Join(repo, "first-child.txt"), []byte("first child\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			gitTestRun(t, repo, "add", "first-child.txt")
+			gitTestRun(t, repo, "commit", "--no-gpg-sign", "-m", "first child")
+			if dirty {
+				if err := os.WriteFile(filepath.Join(repo, "unreported.txt"), []byte("unreported\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := strings.TrimSpace(gitTestRun(t, repo, "rev-parse", "HEAD"))
+			split := sampleSplit()
+			split.Current = 1
+			split.Items[0].Review = map[string]any{
+				"approvedPlan": "第一项", "changes": []change{{File: "first-child.txt", Summary: "第一项改动"}},
+			}
+			store := &splitApprovalStore{task: domain.Task{
+				ID: "task", RepositoryPath: repo, Phase: "risk_review", Status: "waiting_user",
+				Result: map[string]any{splitKey: split, "developmentBranch": "feat-split", "changes": []change{}},
+			}}
+			current := 1
+			err := New(store).Approve(context.Background(), "task", domain.ApprovalAction{
+				Action: "confirm", SplitIndex: &current,
+			}, codex.TurnOptions{})
+			if dirty {
+				if err == nil || store.transitions != 0 {
+					t.Fatalf("unreported changes should block advancement, err=%v transitions=%d", err, store.transitions)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if store.transitions != 1 || store.task.Phase != "release" || taskSplit(store.task).State != "ready_to_release" {
+				t.Fatalf("clean no-change child did not advance: %+v", store.task)
+			}
+			if changes := releaseValue[[]change](store.task.Result["releaseChanges"]); len(changes) != 1 || changes[0].File != "first-child.txt" {
+				t.Fatalf("no-change child discarded the earlier release manifest: %+v", changes)
+			}
+			if after := strings.TrimSpace(gitTestRun(t, repo, "rev-parse", "HEAD")); after != before {
+				t.Fatalf("no-change child unexpectedly created a commit: before=%s after=%s", before, after)
+			}
+		})
+	}
+}
+
 func TestSplitBranchNamingUsesOverallPlan(t *testing.T) {
 	task := domain.Task{Description: "整体交付目标", Result: map[string]any{
 		splitKey: sampleSplit(), "splitPlan": "总方案包含数据模型和查询界面", "summary": "仅当前子需求细节",

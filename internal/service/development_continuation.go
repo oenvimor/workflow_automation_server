@@ -27,7 +27,7 @@ func developmentPrompt(task domain.Task, message string) string {
 	}
 	var state strings.Builder
 	state.WriteString(splitScope(task))
-	state.WriteString("\nA release file manifest is required: inspect Git diff and status before completing. The development_complete changes list must be non-empty; an empty changes list is rejected. Include every file changed for this task with its exact workspace-relative path and a summary, including added and deleted files.\n")
+	state.WriteString("\nInspect Git diff and status before completing. In development_complete, list every changed file with its exact workspace-relative path and summary, including added and deleted files. A split child may submit an empty changes list only when its approved scope requires no code changes and every approved repository is clean; an empty list with unreported changes is rejected.\n")
 	fmt.Fprintf(&state, "\nTask context (verify against the working tree):\nRequirement: %s\nApproved plan:\n%s", task.Description, plan)
 	if repair, ok := task.Result["deploymentRepairInstructions"].(string); ok && repair != "" {
 		fmt.Fprintf(&state, "\nCurrent development scope is limited to repairing the failed deployment. Follow the user's approved repair instructions:\n%s\n", repair)
