@@ -740,7 +740,7 @@ func ReleaseThread(threadID string) error {
 	}
 	registry.Unlock()
 	if p == nil {
-		return errors.New("当前工作台没有持有此会话的写入锁")
+		return nil
 	}
 	if p.currentTurnID() != "" {
 		return errors.New("Codex 正在执行，暂时不能释放会话写入锁")

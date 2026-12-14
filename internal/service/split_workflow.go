@@ -344,14 +344,13 @@ func (w *Workflow) completeSplitItem(ctx context.Context, task domain.Task, resu
 	if err := verifySQLMigration(task.RepositoryPath, result); err != nil {
 		return err
 	}
-	nextResult, phase, status, err := advanceSplitResult(task, copyMap(result), expected)
-	if err != nil {
-		return err
-	}
 	if err := w.commitSplitItem(ctx, task, result); err != nil {
 		return err
 	}
-	result = nextResult
+	result, phase, status, err := advanceSplitResult(task, copyMap(result), expected)
+	if err != nil {
+		return err
+	}
 	if err = w.repo.TransitionSplitTask(ctx, task, phase, status, result); err != nil {
 		return err
 	}
@@ -371,39 +370,45 @@ func (w *Workflow) completeSplitItem(ctx context.Context, task domain.Task, resu
 // A reviewed split item may legitimately reuse existing behavior without changing files.
 // Accept an empty manifest only when every approved repository is on the task branch and clean.
 func (w *Workflow) verifySplitNoChanges(ctx context.Context, task domain.Task) error {
+	clean, err := w.splitRepositoriesClean(ctx, task)
+	if err != nil {
+		return err
+	}
+	if !clean {
+		return errors.New("split item has unreported working-tree changes")
+	}
+	return nil
+}
+
+func (w *Workflow) splitRepositoriesClean(ctx context.Context, task domain.Task) (bool, error) {
 	split := taskSplit(task)
 	if split.State != "executing" || len(split.Repositories) == 0 {
-		return errors.New("split task is missing its approved repository scope")
+		return false, errors.New("split task is missing its approved repository scope")
 	}
 	branches := splitDevelopmentBranches(task, split.Repositories)
 	for _, selector := range split.Repositories {
 		root, err := w.resolveGitRepository(ctx, task.ID, selector)
 		if err != nil {
-			return err
+			return false, err
 		}
 		lock, _ := gitOperationLocks.LoadOrStore(root, &sync.Mutex{})
 		mutex := lock.(*sync.Mutex)
 		mutex.Lock()
-		funcErr := func() error {
-			defer mutex.Unlock()
-			branch, err := gitReleaseValue(ctx, root, "branch", "--show-current")
-			if err != nil || branch == "" || branch != branches[selector] {
-				return fmt.Errorf("repository %s is not on the approved task branch", selector)
-			}
-			status, err := git(ctx, root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
-			if err != nil {
-				return fmt.Errorf("cannot inspect repository %s before approving a no-change split item", selector)
-			}
-			if len(status) != 0 {
-				return fmt.Errorf("split item has unreported working-tree changes in repository %s", selector)
-			}
-			return nil
-		}()
-		if funcErr != nil {
-			return funcErr
+		branch, branchErr := gitReleaseValue(ctx, root, "branch", "--show-current")
+		if branchErr != nil || branch == "" || branch != branches[selector] {
+			mutex.Unlock()
+			return false, fmt.Errorf("repository %s is not on the approved task branch", selector)
+		}
+		status, statusErr := git(ctx, root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
+		mutex.Unlock()
+		if statusErr != nil {
+			return false, fmt.Errorf("cannot inspect repository %s before approving a no-change split item", selector)
+		}
+		if len(status) != 0 {
+			return false, nil
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // Each accepted split item gets its own local commit before the next item starts.
@@ -413,6 +418,14 @@ func (w *Workflow) commitSplitItem(ctx context.Context, task domain.Task, result
 	split := taskSplit(task)
 	if split.State != "executing" || split.Current < 0 || split.Current >= len(split.Items) {
 		return errors.New("当前子需求状态已变化，无法提交本轮代码")
+	}
+	clean, err := w.splitRepositoriesClean(ctx, task)
+	if err != nil {
+		return err
+	}
+	if clean {
+		result["changes"], result["releaseChanges"] = []change{}, []change{}
+		return nil
 	}
 	if len(releaseValue[[]change](task.Result["releaseChanges"])) == 0 && len(releaseValue[[]change](task.Result["changes"])) == 0 {
 		return w.verifySplitNoChanges(ctx, task)

@@ -374,19 +374,21 @@ func (w *Workflow) ReleaseSessionLock(ctx context.Context, id string) error {
 	if err := w.ensureSessionAvailable(ctx, task); err != nil {
 		return err
 	}
-	if task.CodexThreadID == "" {
-		return errors.New("任务没有关联的 Codex 会话")
-	}
-	if codex.IsActive(task.CodexThreadID) {
+	if task.CodexThreadID != "" && codex.IsActive(task.CodexThreadID) {
 		return errors.New("Codex 正在执行，暂时不能释放会话写入锁")
 	}
-	if err := codex.ReleaseThread(task.CodexThreadID); err != nil {
-		return err
+	if task.CodexThreadID != "" {
+		if err := codex.ReleaseThread(task.CodexThreadID); err != nil {
+			return err
+		}
 	}
 	if apifoxReleaseInProgress(task) {
-		return w.failApifoxRelease(ctx, task, "Codex 会话已关闭，Apifox 文档更新中断")
+		if err := w.failApifoxRelease(ctx, task, "Codex 会话已关闭，Apifox 文档更新中断"); err != nil {
+			return err
+		}
 	}
-	return nil
+	w.conversationStreams.closeSubscribers(id)
+	return w.releaseConversationSession(ctx, id)
 }
 
 func (w *Workflow) Conversation(ctx context.Context, id string) ([]codex.Message, error) {

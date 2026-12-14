@@ -291,6 +291,16 @@ func (h *conversationHub) subscriberCount(taskID string) int {
 	return len(h.state(taskID).subscribers)
 }
 
+func (h *conversationHub) closeSubscribers(taskID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	state := h.state(taskID)
+	for subscriber := range state.subscribers {
+		delete(state.subscribers, subscriber)
+		close(subscriber)
+	}
+}
+
 func (h *conversationHub) state(taskID string) *conversationState {
 	state := h.tasks[taskID]
 	if state == nil {
