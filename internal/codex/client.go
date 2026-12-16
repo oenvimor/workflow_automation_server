@@ -30,12 +30,16 @@ type Event struct {
 	Summary string
 }
 type TurnResult struct {
-	Phase   string
-	Text    string
-	Summary string
-	Status  string
-	Error   string
-	Failure string
+	CachedInputTokens *int64
+	TurnID            string
+	Tokens            *int64
+	QuotaPercent      *int32
+	Phase             string
+	Text              string
+	Summary           string
+	Status            string
+	Error             string
+	Failure           string
 }
 type turnError struct {
 	Message string          `json:"message"`
@@ -119,17 +123,20 @@ type TurnOptions struct {
 	ServiceTier     string     `json:"serviceTier,omitempty"`
 }
 type Message struct {
-	Failure        string     `json:"failure,omitempty"`
-	Activities     []Activity `json:"activities,omitempty"`
-	FinalText      *string    `json:"finalText,omitempty"`
-	ElapsedSeconds *int64     `json:"elapsedSeconds,omitempty"`
-	CreatedAt      *time.Time `json:"createdAt,omitempty"`
-	TurnID         string     `json:"turnId,omitempty"`
-	Role           string     `json:"role"`
-	Text           string     `json:"text"`
-	Steps          []Step     `json:"steps,omitempty"`
-	Images         []string   `json:"images,omitempty"`
-	Documents      []string   `json:"documents,omitempty"`
+	CachedInputTokens *int64     `json:"cachedInputTokens,omitempty"`
+	Tokens            *int64     `json:"tokens,omitempty"`
+	QuotaPercent      *int32     `json:"quotaPercent,omitempty"`
+	Failure           string     `json:"failure,omitempty"`
+	Activities        []Activity `json:"activities,omitempty"`
+	FinalText         *string    `json:"finalText,omitempty"`
+	ElapsedSeconds    *int64     `json:"elapsedSeconds,omitempty"`
+	CreatedAt         *time.Time `json:"createdAt,omitempty"`
+	TurnID            string     `json:"turnId,omitempty"`
+	Role              string     `json:"role"`
+	Text              string     `json:"text"`
+	Steps             []Step     `json:"steps,omitempty"`
+	Images            []string   `json:"images,omitempty"`
+	Documents         []string   `json:"documents,omitempty"`
 }
 
 func sortModelsByVersion(models []map[string]any) {
@@ -146,25 +153,33 @@ func sortModelsByVersion(models []map[string]any) {
 }
 
 type process struct {
-	cmd                 *exec.Cmd
-	input               io.WriteCloser
-	mu                  sync.Mutex
-	writeMu             sync.Mutex
-	sendMu              sync.Mutex
-	waiters             map[string]chan response
-	seq                 int
-	done                chan struct{}
-	notifications       chan response
-	callbacks           Callbacks
-	turnOptions         TurnOptions
-	activeTurnID        string
-	activePhase         string
-	reconnectAttempt    int
-	streamItemID        string
-	lastCompletedTurnID string
-	closing             bool
-	lastEventSummary    string
-	pendingUserInput    map[string]response
+	threadID              string
+	turnTokens            map[string]int64
+	turnCachedInputTokens map[string]int64
+	lastCachedInputTotal  *int64
+	turnQuota             map[string]int32
+	turnQuotaStart        map[string]RateLimitWindow
+	pendingQuota          *RateLimitWindow
+	lastTokenTotal        int64
+	cmd                   *exec.Cmd
+	input                 io.WriteCloser
+	mu                    sync.Mutex
+	writeMu               sync.Mutex
+	sendMu                sync.Mutex
+	waiters               map[string]chan response
+	seq                   int
+	done                  chan struct{}
+	notifications         chan response
+	callbacks             Callbacks
+	turnOptions           TurnOptions
+	activeTurnID          string
+	activePhase           string
+	reconnectAttempt      int
+	streamItemID          string
+	lastCompletedTurnID   string
+	closing               bool
+	lastEventSummary      string
+	pendingUserInput      map[string]response
 }
 
 var registry = struct {
@@ -216,6 +231,7 @@ func Start(cwd string, callbacks Callbacks) (string, error) {
 		return "", errors.New("app-server 未返回 thread id")
 	}
 	threadID := result.Thread.ID
+	p.threadID = threadID
 	registry.Lock()
 	registry.threads[threadID] = p
 	registry.Unlock()
@@ -438,6 +454,7 @@ func SendWithOptions(threadID, prompt string, callbacks Callbacks, options TurnO
 			p.close()
 			return fmt.Errorf("恢复 Codex 会话失败：%w", err)
 		}
+		p.threadID = threadID
 		registry.Lock()
 		registry.threads[threadID] = p
 		registry.Unlock()
@@ -473,6 +490,13 @@ func SendWithOptions(threadID, prompt string, callbacks Callbacks, options TurnO
 	}
 	next.Documents = options.Documents
 	next.ImagePaths = options.ImagePaths
+	if p.threadID != "" {
+		if limits, err := p.readTurnRateLimits(); err == nil {
+			p.mu.Lock()
+			p.pendingQuota = limits.RateLimits.Primary
+			p.mu.Unlock()
+		}
+	}
 	if err := p.turn(threadID, prompt, next); err != nil {
 		return err
 	}
@@ -547,6 +571,18 @@ func AnswerUserInput(threadID, requestID string, answers map[string][]string) er
 }
 
 // Read retrieves conversation content from Codex by its persisted thread ID. It never writes the content locally.
+func (p *process) readTurnRateLimits() (AccountRateLimits, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	raw, err := p.requestContext(ctx, "account/rateLimits/read", map[string]any{})
+	if err != nil {
+		return AccountRateLimits{}, err
+	}
+	var limits AccountRateLimits
+	err = json.Unmarshal(raw, &limits)
+	return limits, err
+}
+
 func Read(ctx context.Context, threadID string) ([]Message, error) {
 	registry.Lock()
 	p := registry.threads[threadID]
@@ -608,7 +644,40 @@ func Read(ctx context.Context, threadID string) ([]Message, error) {
 			}
 		}
 	}
+	p.mu.Lock()
+	for i := range messages {
+		if messages[i].Role == "codex" {
+			messages[i].Tokens, messages[i].QuotaPercent = p.turnUsage(messages[i].TurnID)
+			messages[i].CachedInputTokens = p.cachedInputTokens(messages[i].TurnID)
+		}
+	}
+	p.mu.Unlock()
+	for i := range messages {
+		m := &messages[i]
+		if m.Role == "codex" && (m.Tokens == nil || m.QuotaPercent == nil || m.CachedInputTokens == nil) {
+			restoreUsage(usagePath(m.TurnID), m)
+		}
+	}
 	return messages, nil
+}
+
+// Caller holds p.mu. A missing sample differs from a measured zero.
+func (p *process) turnUsage(id string) (tokens *int64, quota *int32) {
+	if value, ok := p.turnTokens[id]; ok {
+		tokens = &value
+	}
+	if value, ok := p.turnQuota[id]; ok {
+		quota = &value
+	}
+	return
+}
+
+// Caller holds p.mu.
+func (p *process) cachedInputTokens(id string) *int64 {
+	if value, ok := p.turnCachedInputTokens[id]; ok {
+		return &value
+	}
+	return nil
 }
 
 func conversationTimestamp(itemMillis, turnSeconds int64) *time.Time {
@@ -962,6 +1031,59 @@ func (p *process) respondServerError(id json.RawMessage, code int, message strin
 }
 
 func (p *process) handleNotification(msg response) {
+	if msg.Method == "thread/tokenUsage/updated" {
+		var event struct {
+			TurnID     string `json:"turnId"`
+			TokenUsage struct {
+				Total struct {
+					TotalTokens       int64  `json:"totalTokens"`
+					CachedInputTokens *int64 `json:"cachedInputTokens"`
+				} `json:"total"`
+				Last struct {
+					TotalTokens       int64  `json:"totalTokens"`
+					CachedInputTokens *int64 `json:"cachedInputTokens"`
+				} `json:"last"`
+			} `json:"tokenUsage"`
+		}
+		if json.Unmarshal(msg.Params, &event) == nil {
+			p.mu.Lock()
+			if p.turnTokens == nil {
+				p.turnTokens = make(map[string]int64)
+			}
+			increment := event.TokenUsage.Total.TotalTokens - p.lastTokenTotal
+			if p.lastTokenTotal == 0 {
+				increment = event.TokenUsage.Last.TotalTokens
+			}
+			id := event.TurnID
+			if id == "" {
+				id = p.activeTurnID
+			}
+			if increment > 0 && id != "" {
+				p.turnTokens[id] += increment
+			}
+			if total := event.TokenUsage.Total.CachedInputTokens; total != nil {
+				var increment *int64
+				if p.lastCachedInputTotal == nil || *total < *p.lastCachedInputTotal {
+					increment = event.TokenUsage.Last.CachedInputTokens
+				} else {
+					delta := *total - *p.lastCachedInputTotal
+					increment = &delta
+				}
+				if id != "" && increment != nil {
+					if p.turnCachedInputTokens == nil {
+						p.turnCachedInputTokens = make(map[string]int64)
+					}
+					p.turnCachedInputTokens[id] += *increment
+				}
+				p.lastCachedInputTotal = total
+			}
+			if event.TokenUsage.Total.TotalTokens > p.lastTokenTotal {
+				p.lastTokenTotal = event.TokenUsage.Total.TotalTokens
+			}
+			p.mu.Unlock()
+		}
+		return
+	}
 	if msg.Method == "serverRequest/resolved" {
 		var params struct {
 			RequestID json.RawMessage `json:"requestId"`
@@ -1006,6 +1128,13 @@ func (p *process) handleNotification(msg response) {
 	phase := p.activePhase
 	if startedTurnID != "" {
 		p.activeTurnID = startedTurnID
+		if p.pendingQuota != nil {
+			if p.turnQuotaStart == nil {
+				p.turnQuotaStart = make(map[string]RateLimitWindow)
+			}
+			p.turnQuotaStart[startedTurnID] = *p.pendingQuota
+			p.pendingQuota = nil
+		}
 		p.streamItemID = ""
 		p.reconnectAttempt = 0
 	}
@@ -1132,6 +1261,7 @@ func (p *process) handleNotification(msg response) {
 		finalSummary = strings.Join(finalParts, "\n\n")
 	}
 	result := TurnResult{
+		TurnID:  completedTurnID,
 		Phase:   phase,
 		Text:    text,
 		Summary: finalSummary,
@@ -1141,7 +1271,31 @@ func (p *process) handleNotification(msg response) {
 	if params.Turn.Error != nil {
 		result.Error = params.Turn.Error.Message
 	}
-	go callbacks.OnTurnCompleted(result)
+	go func() {
+		p.mu.Lock()
+		start, ok := p.turnQuotaStart[completedTurnID]
+		delete(p.turnQuotaStart, completedTurnID)
+		p.mu.Unlock()
+		if ok {
+			if limits, err := p.readTurnRateLimits(); err == nil && limits.RateLimits.Primary != nil {
+				end := limits.RateLimits.Primary
+				if end.UsedPercent >= start.UsedPercent && (start.ResetsAt == nil || end.ResetsAt == nil || *start.ResetsAt == *end.ResetsAt) {
+					p.mu.Lock()
+					if p.turnQuota == nil {
+						p.turnQuota = make(map[string]int32)
+					}
+					p.turnQuota[completedTurnID] = end.UsedPercent - start.UsedPercent
+					p.mu.Unlock()
+				}
+			}
+		}
+		p.mu.Lock()
+		result.Tokens, result.QuotaPercent = p.turnUsage(completedTurnID)
+		result.CachedInputTokens = p.cachedInputTokens(completedTurnID)
+		p.mu.Unlock()
+		cacheUsage(usagePath(result.TurnID), cachedUsage{Tokens: result.Tokens, QuotaPercent: result.QuotaPercent, CachedInputTokens: result.CachedInputTokens})
+		callbacks.OnTurnCompleted(result)
+	}()
 }
 
 func eventSummary(msg response) string {

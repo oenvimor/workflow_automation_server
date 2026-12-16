@@ -42,8 +42,11 @@ func TestArchiveTrashRetention(t *testing.T) {
 	if err := store.MoveArchivedTasks(ctx, []string{id}, domain.TrashArchiveGroupID); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetArchived(ctx, id, false, ""); !errors.Is(err, domain.ErrArchiveTrashProtected) {
+	if err := store.SetArchived(ctx, id, false, ""); err != nil {
 		t.Fatalf("restore trash task returned %v", err)
+	}
+	if err := store.SetArchived(ctx, id, true, domain.TrashArchiveGroupID); err != nil {
+		t.Fatal(err)
 	}
 	if err := store.MoveArchivedTasks(ctx, []string{id}, domain.DefaultArchiveGroupID); !errors.Is(err, domain.ErrArchiveTrashProtected) {
 		t.Fatalf("move trash task returned %v", err)

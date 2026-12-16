@@ -16,13 +16,10 @@ func TestDevelopmentContinuationAllowsProgressUpToSafetyLimit(t *testing.T) {
 	hub := newConversationHub()
 	run := hub.developmentRun("develop")
 	run.start("baseline")
-	for want := 1; want <= maxDevelopmentContinuations; want++ {
-		if got, progressed := run.takeContinuation(fmt.Sprint(want)); !progressed || got != want {
+	for want := 1; want <= maxDevelopmentContinuations+1; want++ {
+		if got, progressed := run.takeContinuation(fmt.Sprint(want)); !progressed || got != 1 {
 			t.Fatalf("continuation %d = %d, progress=%v", want, got, progressed)
 		}
-	}
-	if got, _ := run.takeContinuation("another change"); got != 0 {
-		t.Fatal("continuation ran past the overall limit")
 	}
 	if got, _ := hub.developmentRun("other").takeContinuation("other"); got != 0 {
 		t.Fatal("a different task inherited the budget")
@@ -33,11 +30,15 @@ func TestDevelopmentContinuationStopsOnRepeatedWorktree(t *testing.T) {
 	var run developmentRun
 	run.start("baseline")
 	for i, snapshot := range []string{"baseline", "implementation", "baseline"} {
-		if attempt, progress := run.takeContinuation(snapshot); attempt != i+1 || progress != (i == 1) {
+		expected := i + 1
+		if i > 0 {
+			expected = i
+		}
+		if attempt, progress := run.takeContinuation(snapshot); attempt != expected || progress != (i == 1) {
 			t.Fatalf("turn %d: continuation=%d progress=%v", i+1, attempt, progress)
 		}
 	}
-	if attempt, progress := run.takeContinuation("implementation"); attempt != 0 || progress {
+	if attempt, progress := run.takeContinuation("implementation"); attempt != 3 || progress {
 		t.Fatalf("repeating an earlier worktree should stop: continuation=%d progress=%v", attempt, progress)
 	}
 }
@@ -155,5 +156,17 @@ func TestApplyCompletedRevisionUpdatesCurrentPlan(t *testing.T) {
 	applyCompletedRevision(result, "")
 	if plan, _ := result["approvedPlan"].(string); !strings.Contains(plan, "完整新方案") || !strings.Contains(plan, "下一轮变更") {
 		t.Fatalf("fallback lost the current plan or the accepted change: %q", plan)
+	}
+}
+
+func TestContinuationReusesLiveThread(t *testing.T) {
+	task := domain.Task{CodexThreadID: "live", Description: "原始需求正文", Result: map[string]any{"approvedPlan": "完整执行方案", "developmentCheckpoint": map[string]any{"summary": "已更新服务", "nextAction": "补充测试"}}}
+	prompt := developmentPrompt(task, developmentContinuationPrompt)
+	if strings.Contains(prompt, task.Description) || strings.Contains(prompt, "完整执行方案") || !strings.Contains(prompt, "补充测试") || !strings.Contains(prompt, "development_complete") {
+		t.Fatal(prompt)
+	}
+	task.CodexThreadID = ""
+	if !strings.Contains(developmentPrompt(task, developmentContinuationPrompt), "完整执行方案") {
+		t.Fatal("missing recovery context")
 	}
 }

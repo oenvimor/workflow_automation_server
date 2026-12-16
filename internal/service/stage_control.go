@@ -117,7 +117,12 @@ func (w *Workflow) retryPhase(ctx context.Context, task domain.Task, options cod
 
 func (w *Workflow) startCodexPhase(ctx context.Context, task domain.Task, options codex.TurnOptions, run *developmentRun) error {
 	phase := task.Phase
-	request := "继续处理当前阶段。结合会话中此前的指令和已完成的工作。\n" + initialPlanContext(task.Description, task.ImplementationApproach)
+	request := "继续处理当前阶段。结合会话中此前的指令和已完成的工作。"
+	// 同一会话自动推进子需求时已有完整原文。重试或新会话仍补齐上下文。
+	reuseChildContext := task.CodexThreadID != "" && taskSplit(task).State == "executing" && (task.Status == "ready" || task.Status == "running")
+	if !reuseChildContext && phase != "development" {
+		request += "\n" + initialPlanContext(task.Description, task.ImplementationApproach)
+	}
 	switch phase {
 	case "plan", "development", "dev_review", "code_review", "risk_review":
 	default:
@@ -134,11 +139,15 @@ func (w *Workflow) startCodexPhase(ctx context.Context, task domain.Task, option
 	if phase == "plan" {
 		w.conversationStreams.markPlanTurn(task.ID)
 	}
-	if phase == "development" && (task.Status == "ready" || task.Status == "running") {
-		request = "用户已确认启动开发，请按以下原始需求及已保存的方案开始实现。\n" + request
+	if phase == "development" {
+		request = "用户已确认启动开发，按已审核方案实现。"
 	}
 	if phase == "code_review" {
-		request = "请审查本任务当前代码差异。\n" + request
+		if taskSplit(task).State == "overall_review" {
+			request = overallReviewScope(task) + "\n" + request
+		} else {
+			request = "请审查本任务当前代码差异。\n" + request
+		}
 	}
 	if phase == "plan" {
 		directory := os.Getenv("WORKFLOW_IMAGE_DIR")
@@ -160,7 +169,7 @@ func (w *Workflow) startCodexPhase(ctx context.Context, task domain.Task, option
 	snapshot := ""
 	autoContinue := phase == "development"
 	if autoContinue {
-		prompt = developmentPrompt(task, request)
+		prompt = buildDevelopmentPrompt(task, request, reuseChildContext)
 		var fixes []string
 		for _, risk := range risksFrom(task.Result) {
 			if risk.Status == "fixing" {

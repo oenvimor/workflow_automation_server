@@ -1,29 +1,25 @@
 package service
 
 import (
-	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
+	"workflow-automation/internal/domain"
 )
 
-func TestGenerateTaskTitleSummarizesCompleteRequest(t *testing.T) {
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "codex")
-	script := "#!/bin/sh\ncat > title-prompt.txt\nprintf '优化部署失败后的重试流程\\n'\n"
-	if err := os.WriteFile(bin, []byte(script), 0755); err != nil {
-		t.Fatal(err)
+func TestTaskTitleFromFirstPlan(t *testing.T) {
+	task := domain.Task{Result: map[string]any{"pendingTaskTitle": true}}
+	prompt := taskPlanPrompt(task, initialPlanContext("部署失败后可重试", "沿用原部署参数"))
+	for _, want := range []string{"taskTitle", "部署失败后可重试", "沿用原部署参数"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatal(prompt)
+		}
 	}
-	t.Setenv("CODEX_BIN", bin)
-	title, err := generateTaskTitle(context.Background(), dir, "背景说明\n部署失败后可重试", "沿用原部署参数")
-	if err != nil || title != "优化部署失败后的重试流程" {
-		t.Fatalf("unexpected generated title %q: %v", title, err)
+	event, ok := parseWorkflowEvent(`WORKFLOW_EVENT: {"type":"plan_ready","taskTitle":"优化部署失败后的重试流程"}`)
+	if !ok || proposedTaskTitle(task.Result, event.TaskTitle) != "优化部署失败后的重试流程" {
+		t.Fatal(event)
 	}
-	prompt, err := os.ReadFile(filepath.Join(dir, "title-prompt.txt"))
-	if err != nil || !strings.Contains(string(prompt), "背景说明\n部署失败后可重试") ||
-		!strings.Contains(string(prompt), "沿用原部署参数") {
-		t.Fatalf("Codex did not receive the full input: %q, %v", prompt, err)
+	if proposedTaskTitle(nil, event.TaskTitle) != "" || proposedTaskTitle(task.Result, "多行\n标题") != "" {
+		t.Fatal("invalid title overwrite")
 	}
 }
 

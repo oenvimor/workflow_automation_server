@@ -20,28 +20,30 @@ type RequirementImage struct {
 }
 
 type RequirementInput struct {
-	BodyHTML        string             `json:"bodyHtml,omitempty"`
-	UpdateIteration bool               `json:"-"`
-	IterationID     string             `json:"iterationId,omitempty"`
-	Title           string             `json:"title"`
-	Body            string             `json:"body"`
-	SourceURL       string             `json:"sourceUrl"`
-	DingTalkURL     string             `json:"dingTalkUrl"`
-	Images          []RequirementImage `json:"images,omitempty"`
-	Priority        string             `json:"priority"`
-	DueDate         string             `json:"dueDate"`
+	BodyHTML           string             `json:"bodyHtml,omitempty"`
+	UpdateIteration    bool               `json:"-"`
+	IterationID        string             `json:"iterationId,omitempty"`
+	Title              string             `json:"title"`
+	Body               string             `json:"body"`
+	SourceURL          string             `json:"sourceUrl"`
+	DingTalkURL        string             `json:"dingTalkUrl"`
+	DingTalkProjectURL string             `json:"dingTalkProjectUrl"`
+	Images             []RequirementImage `json:"images,omitempty"`
+	Priority           string             `json:"priority"`
+	DueDate            string             `json:"dueDate"`
 }
 
 type Requirement struct {
 	IterationName string `json:"iterationName,omitempty"`
 	RequirementInput
-	ID           string    `json:"id"`
-	TaskID       string    `json:"taskId,omitempty"`
-	TaskPhase    string    `json:"taskPhase,omitempty"`
-	TaskStatus   string    `json:"taskStatus,omitempty"`
-	TaskArchived bool      `json:"taskArchived,omitempty"`
-	CreatedAt    time.Time `json:"createdAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+	ID                 string    `json:"id"`
+	TaskID             string    `json:"taskId,omitempty"`
+	TaskPhase          string    `json:"taskPhase,omitempty"`
+	TaskStatus         string    `json:"taskStatus,omitempty"`
+	TaskArchived       bool      `json:"taskArchived,omitempty"`
+	TaskArchiveGroupID string    `json:"taskArchiveGroupId,omitempty"`
+	CreatedAt          time.Time `json:"createdAt"`
+	UpdatedAt          time.Time `json:"updatedAt"`
 }
 
 const RequirementPageSize = 20

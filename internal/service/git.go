@@ -126,6 +126,10 @@ func (w *Workflow) GitRepositories(ctx context.Context, id string) (GitRepositor
 	if err != nil {
 		return GitRepositories{}, err
 	}
+	return scanGitRepositories(ctx, base)
+}
+
+func scanGitRepositories(ctx context.Context, base string) (GitRepositories, error) {
 	scanCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	result := GitRepositories{List: []GitRepository{}}

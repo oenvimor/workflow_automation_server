@@ -87,6 +87,18 @@ func (w *Workflow) releaseRepositories(ctx context.Context, task domain.Task) ([
 		}
 		files = releaseValue[[]change](task.Result["changes"])
 	}
+	if task.Result["postCompletionRevision"] == true && split.State == "releasing" {
+		// A revision to a completed split task releases on the original feature
+		// branch. Include its previously approved child files so branch history
+		// is validated against the task's full approved scope.
+		for _, item := range split.Items {
+			approved := releaseValue[[]change](item.Review["releaseChanges"])
+			if len(approved) == 0 {
+				approved = releaseValue[[]change](item.Review["changes"])
+			}
+			files = append(files, approved...)
+		}
+	}
 	for _, entry := range files {
 		path := filepath.Clean(entry.File)
 		if path == "." || filepath.IsAbs(path) || !withinDirectory(base, filepath.Join(base, path)) {
@@ -176,6 +188,9 @@ func (w *Workflow) executeGitRelease(ctx context.Context, task domain.Task, resu
 			return false, err
 		}
 	}
+	if split := taskSplit(task); split.State == "releasing" {
+		repos = includeApprovedSplitFiles(repos, split)
+	}
 	result["releaseGitRepositories"] = repos
 	for i := range repos {
 		repo := &repos[i]
@@ -223,6 +238,38 @@ func (w *Workflow) executeGitRelease(ctx context.Context, task domain.Task, resu
 	return false, nil
 }
 
+func includeApprovedSplitFiles(repos []releaseRepository, split splitWorkflow) []releaseRepository {
+	for i := range repos {
+		known := make(map[string]bool, len(repos[i].Files))
+		for _, file := range repos[i].Files {
+			known[filepath.ToSlash(file)] = true
+		}
+		prefix := strings.Trim(filepath.ToSlash(repos[i].Path), ". /")
+		for _, item := range split.Items {
+			files := releaseValue[[]change](item.Review["releaseChanges"])
+			if len(files) == 0 {
+				files = releaseValue[[]change](item.Review["changes"])
+			}
+			for _, entry := range files {
+				file := filepath.ToSlash(filepath.Clean(entry.File))
+				if prefix != "" {
+					filePrefix := prefix + "/"
+					if !strings.HasPrefix(file, filePrefix) {
+						continue
+					}
+					file = strings.TrimPrefix(file, filePrefix)
+				}
+				if file != "." && !known[file] {
+					repos[i].Files = append(repos[i].Files, file)
+					known[file] = true
+				}
+			}
+		}
+		sort.Strings(repos[i].Files)
+	}
+	return repos
+}
+
 func (w *Workflow) releaseGitRepository(ctx context.Context, root string, repo *releaseRepository, result map[string]any, update func(string) error) (bool, error) {
 	if repo.Source == "" {
 		if err := update("检查分支与提交范围"); err != nil {
@@ -259,7 +306,8 @@ func (w *Workflow) releaseGitRepository(ctx context.Context, root string, repo *
 			if err != nil {
 				return false, errors.New("无法核对开发分支现有提交")
 			}
-			for _, path := range splitGitPaths(previous) {
+			previousPaths := splitGitPaths(previous)
+			for _, path := range previousPaths {
 				if !allowed[path] {
 					return false, fmt.Errorf("开发分支包含发布清单之外的已提交改动：%s", path)
 				}
@@ -296,7 +344,7 @@ func (w *Workflow) releaseGitRepository(ctx context.Context, root string, repo *
 				if _, err := git(ctx, root, args...); err != nil {
 					return false, errors.New("提交已审核文件失败，请检查 Git 状态和提交钩子")
 				}
-			} else if len(splitGitPaths(previous)) == 0 {
+			} else if len(previousPaths) == 0 {
 				return false, errors.New("发布清单中没有可提交或合入的改动")
 			}
 		}

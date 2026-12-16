@@ -9,6 +9,10 @@ import (
 
 // ConversationUpdate carries one assistant turn update to an open workbench session.
 type ConversationUpdate struct {
+	CachedInputTokens  *int64                  `json:"cachedInputTokens,omitempty"`
+	TurnID             string                  `json:"turnId,omitempty"`
+	Tokens             *int64                  `json:"tokens,omitempty"`
+	QuotaPercent       *int32                  `json:"quotaPercent,omitempty"`
 	Failure            string                  `json:"failure,omitempty"`
 	Activities         []codex.Activity        `json:"activities,omitempty"`
 	Reconnect          *codex.Reconnect        `json:"reconnect,omitempty"`

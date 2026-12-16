@@ -32,6 +32,7 @@ func validateRequirement(input domain.RequirementInput) (domain.RequirementInput
 	input.Title = strings.TrimSpace(input.Title)
 	input.SourceURL = strings.TrimSpace(input.SourceURL)
 	input.DingTalkURL = strings.TrimSpace(input.DingTalkURL)
+	input.DingTalkProjectURL = strings.TrimSpace(input.DingTalkProjectURL)
 	if input.Title == "" || strings.TrimSpace(input.Body) == "" {
 		return input, &RequirementValidationError{"标题和需求正文均为必填项"}
 	}
@@ -39,7 +40,7 @@ func validateRequirement(input domain.RequirementInput) (domain.RequirementInput
 		return input, &RequirementValidationError{"标题最多 200 字，正文最多 50000 字"}
 	}
 	for _, field := range []struct{ label, value string }{
-		{"原始需求文档链接", input.SourceURL}, {"钉钉任务链接", input.DingTalkURL},
+		{"原始需求文档链接", input.SourceURL}, {"钉钉任务链接", input.DingTalkURL}, {"钉钉项目链接", input.DingTalkProjectURL},
 	} {
 		if field.value == "" {
 			continue

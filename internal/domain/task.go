@@ -8,7 +8,7 @@ import (
 const DefaultArchiveGroupID = "default"
 const TrashArchiveGroupID = "trash"
 
-var ErrArchiveTrashProtected = errors.New("垃圾箱是固定分组，其中的任务无法恢复或移出")
+var ErrArchiveTrashProtected = errors.New("垃圾箱是固定分组，其中的任务无法直接移动")
 
 var (
 	ErrTaskNotArchived           = errors.New("只有已归档的任务可以移动分组")
@@ -38,6 +38,7 @@ type ArchiveGroup struct {
 }
 
 type Approval struct {
+	TaskTitle string    `json:"-"`
 	ID        string    `json:"id"`
 	TaskID    string    `json:"taskId,omitempty"`
 	Phase     string    `json:"phase"`

@@ -174,9 +174,6 @@ func (s *Store) SetArchived(ctx context.Context, id string, archived bool, group
 			updates["archived_status"] = &previousStatus
 			updates["archived_at"] = &now
 		} else if !archived && task.ArchivedAt != nil {
-			if task.ArchiveGroupID != nil && *task.ArchiveGroupID == domain.TrashArchiveGroupID {
-				return domain.ErrArchiveTrashProtected
-			}
 			previousStatus := "running"
 			if task.ArchivedStatus != nil && *task.ArchivedStatus != "" {
 				previousStatus = *task.ArchivedStatus
@@ -298,6 +295,9 @@ func (s *Store) CreateApproval(ctx context.Context, approval domain.Approval, re
 		taskUpdates := map[string]any{
 			"updated_at": now,
 			"phase":      approval.Phase,
+		}
+		if approval.TaskTitle != "" {
+			taskUpdates["title"] = approval.TaskTitle
 		}
 		if task.ArchivedAt != nil {
 			taskUpdates["archived_status"] = "waiting_approval"

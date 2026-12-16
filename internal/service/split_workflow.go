@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -27,11 +28,53 @@ type splitItem struct {
 }
 
 type splitWorkflow struct {
-	GlobalAnalysis string      `json:"globalAnalysis,omitempty"`
-	State          string      `json:"state"`
-	Current        int         `json:"current"`
-	Items          []splitItem `json:"items"`
-	Repositories   []string    `json:"repositories,omitempty"`
+	OverallApproved bool              `json:"overallApproved,omitempty"`
+	StartHeads      map[string]string `json:"startHeads,omitempty"`
+	GlobalAnalysis  string            `json:"globalAnalysis,omitempty"`
+	State           string            `json:"state"`
+	Current         int               `json:"current"`
+	Items           []splitItem       `json:"items"`
+	Repositories    []string          `json:"repositories,omitempty"`
+}
+
+func splitStartHeads(ctx context.Context, path string) map[string]string {
+	base, err := filepath.Abs(path)
+	if err != nil {
+		return nil
+	}
+	base, err = filepath.EvalSymlinks(base)
+	if err != nil {
+		return nil
+	}
+	repos, _ := scanGitRepositories(ctx, base)
+	heads := map[string]string{}
+	for _, repo := range repos.List {
+		if head, err := gitReleaseValue(ctx, repo.Root, "rev-parse", "--verify", "HEAD"); err == nil {
+			heads[repo.Path] = head
+		}
+	}
+	return heads
+}
+
+func overallReviewScope(task domain.Task) string {
+	split := taskSplit(task)
+	var b strings.Builder
+	b.WriteString("只读总审查：逐仓检查任务起点至 HEAD 的完整 git diff 和提交记录，另查暂存、未暂存及新增文件。覆盖所有已提交子需求、整改、跨项交互和回归，按最终批准范围验收。区分无关改动；基线缺失或不可用时结合任务创建时间、提交历史和文件清单核对，将无法验证的范围列为风险。\n")
+	fmt.Fprintf(&b, "任务创建时间：%s\n", task.CreatedAt)
+	for _, repo := range split.Repositories {
+		head := split.StartHeads[repo]
+		if head == "" {
+			head = "未知"
+		}
+		fmt.Fprintf(&b, "仓库 %q 起点 %s\n", repo, head)
+	}
+	for _, item := range split.Items {
+		fmt.Fprintf(&b, "- %s：%s；验收：%s\n", item.Title, item.Scope, item.Acceptance)
+	}
+	for _, file := range releaseValue[[]change](task.Result["releaseChanges"]) {
+		fmt.Fprintf(&b, "%q ", file.File)
+	}
+	return b.String()
 }
 
 func taskSplit(task domain.Task) splitWorkflow {
@@ -73,30 +116,26 @@ func splitScope(task domain.Task) string {
 
 func taskPlanPrompt(task domain.Task, request string) string {
 	if draftingSplit(task) {
-		request = `当前是总需求拆分，保持只读。先检查仓库的真实入口、服务逻辑和数据存储，再写独立的全局分析，最后按实施顺序拆成可单独开发与验收的子需求并明确总数。
-全局分析使用 Markdown。先用一段话概括旧行为到目标行为的变化和推荐方案，再写：
+		request = `当前是总需求拆分，保持只读。核实入口、服务和存储，按实施顺序列出可独立开发验收的子需求总数及清单。先给独立 Markdown 全局分析（原文写入 plan_ready.globalAnalysis），概括行为变化与推荐方案，再分节：
 ## 之前怎么做
-结合代码证据说明旧接口、关键校验、状态流转和存储；区分已有客户端入口限制与服务端实际行为，并标出未核实的事实。
+引用代码说明旧接口、校验、状态和存储，区分客户端限制、服务端行为与未核实项。
 ## 现在需要怎么做
-列出新版各阶段的目标行为、状态变化和异常结果；需要对比多阶段时可使用表格。
+分阶段说明目标、状态变化、异常结果，必要时用表格。
 ## 参考旧接口，建议怎么实现
-明确是否新增接口，并说明原因。若新增，说明参考哪个旧接口、哪些校验与底层逻辑可复用，以及如何兼容旧客户端；若沿用旧接口，写清在旧入口如何修改、如何维持原有契约。交代数据库表、字段或其他状态存储是否变化，适用时说明权限、幂等和并发处理。最后概括拆分顺序。
-按原文将这份全局分析单独写入 plan_ready 事件的 "globalAnalysis" 字符串，不要混入逐项清单。每项子需求写清以下内容：
-- 原实现：说明当前行为、调用链和缺口，引用已确认的代码入口；全新能力说明现有系统缺少什么。
-- 需求实现：明确本项交付后的目标行为，包括关键输入、输出、状态变化和异常结果。
-- 拆分原因：逐项解释为什么要把这一块单列，说明它与相邻子需求的边界，以及独立开发或验收能带来什么具体好处。结合实际模块和改动，避免每项复用同一套泛泛理由。
-- 影响范围：列出涉及的后端模块、接口或数据，并明确哪些逻辑留给其他子需求。
-- 如何实现：逐项明确是否新增接口、是否新增数据库表、是否新增数据库字段，每类都写明是或否。若新增，写清接口方法与路径、表名及用途、字段所属表与名称及用途；若复用或修改已有接口或表，说明复用或修改的位置。再简述串联和验证步骤。
-- 风险与验收：给出实际适用的边界、兼容性或回归风险，并写明场景、预期结果和可验证的判定条件。避免笼统写“测试通过”。
-不要修改代码。用户要求调整时，重新提交完整清单。可见回复和结构化清单应提供同样的具体信息。最后的 plan_ready 事件包含 "splitItems":[{"title":"标题","analysis":"原实现及缺口","targetBehavior":"交付后的目标行为","splitReason":"为什么这部分应单独拆分","scope":"影响范围与排除范围","steps":["新增接口：是或否，若是写明方法、路径与用途","新增数据库表：是或否，若是写明表名与用途","新增数据库字段：是或否，若是写明所属表、字段名与用途","串联与验证步骤"],"risks":["实际风险与处理方式"],"acceptance":"具体场景及预期"}]（2 至 20 项），以及总需求会修改的所有 Git 仓库目录 "repositories"。等待用户审核拆分。` + "\n\n" + request
+说明接口增改与复用理由、兼容、数据变化、权限、幂等、并发和拆分顺序。
+可见清单与事件同样具体。每项提供调用链证据与缺口、输入输出和异常、独立拆分理由及相邻边界、实际风险和可验证场景。接口、表、字段逐类明确是否新增及复用修改位置。调整时提交完整清单。最后的 plan_ready 事件包含 "splitItems":[{"title":"标题","analysis":"原实现及缺口","targetBehavior":"交付后的目标行为","splitReason":"为什么这部分应单独拆分","scope":"影响范围与排除范围","steps":["新增接口：是或否，若是写明方法、路径与用途","新增数据库表：是或否，若是写明表名与用途","新增数据库字段：是或否，若是写明所属表、字段名与用途","串联与验证步骤"],"risks":["实际风险与处理方式"],"acceptance":"具体场景及预期"}]（2 至 20 项），以及总需求会修改的所有 Git 仓库目录 "repositories"。等待用户审核拆分。` + "\n\n" + request
 	} else {
 		split := taskSplit(task)
 		request = splitScope(task) + request
 		if split.State == "executing" {
-			request += `\n\n本轮是子需求方案审核或修改后的重新提交。最后的 plan_ready 事件必须包含 splitItems 数组，且恰好一项，即当前子需求的完整最新记录。根据本次方案同步 title、analysis、targetBehavior、splitReason、scope、steps、risks、acceptance；未变化的字段沿用原值。不得改写其他子需求、全局分析或已批准仓库范围。格式："splitItems":[{"title":"...","analysis":"...","targetBehavior":"...","splitReason":"...","scope":"...","steps":["..."],"risks":["..."],"acceptance":"..."}]`
+			request += "\n\n" + `本轮是子需求方案审核或修改后的重新提交。最后的 plan_ready 事件必须包含 splitItems 数组，且恰好一项，即当前子需求的完整最新记录。根据本次方案同步 title、analysis、targetBehavior、splitReason、scope、steps、risks、acceptance；未变化的字段沿用原值。不得改写其他子需求、全局分析或已批准仓库范围。格式："splitItems":[{"title":"...","analysis":"...","targetBehavior":"...","splitReason":"...","scope":"...","steps":["..."],"risks":["..."],"acceptance":"..."}]`
 		}
 	}
-	return workflowPrompt("plan", request)
+	prompt := workflowPrompt("plan", request)
+	if task.Result["pendingTaskTitle"] == true {
+		prompt = strings.Replace(prompt, userRequestHeader, "\n在 plan_ready 中加 taskTitle，用简体中文概括完整需求和实现目标，单行30字内，保留必要技术名词。"+userRequestHeader, 1)
+	}
+	return prompt
 }
 
 func revisedSplitItem(split splitWorkflow, proposed []splitItem) (splitWorkflow, error) {
@@ -308,8 +347,7 @@ func advanceSplitResult(task domain.Task, result map[string]any, expected *int) 
 	if split.Current < len(split.Items) {
 		return freshSplitResult(task, split), "plan", "ready", nil
 	}
-	split.State = "ready_to_release"
-	result[splitKey] = split
+	prepareOverallReview(result, split)
 	result["planRepositories"] = split.Repositories
 	var changes []change
 	var checks, plans []string
@@ -330,7 +368,16 @@ func advanceSplitResult(task domain.Task, result map[string]any, expected *int) 
 	}
 	result["changes"], result["releaseChanges"], result["checks"] = changes, changes, checks
 	result["approvedPlan"] = strings.Join(plans, "\n\n")
-	return result, "release", "waiting_user", nil
+	return result, "code_review", "running", nil
+}
+
+func prepareOverallReview(result map[string]any, split splitWorkflow) {
+	split.State = "overall_review"
+	for _, key := range []string{"risks", "reviewSummary", "codeReviewResult", "fixSummary", "developmentReviewResult", "developmentReport", "developmentRevision", "sqlMigration", "sqlMigrationApplied"} {
+		delete(result, key)
+	}
+	result["developmentSummary"] = fmt.Sprintf("全部 %d 项子需求已通过审核", len(split.Items))
+	result[splitKey] = split
 }
 
 func (w *Workflow) startSplitItem(ctx context.Context, task domain.Task, options codex.TurnOptions, run *developmentRun) error {
@@ -355,16 +402,12 @@ func (w *Workflow) completeSplitItem(ctx context.Context, task domain.Task, resu
 		return err
 	}
 	message := "当前子需求已审核，开始分析下一项"
-	if phase == "release" {
-		message = "全部子需求已审核，等待确认统一发布"
+	if phase == "code_review" {
+		message = "全部子需求已审核，开始总 Code Review"
 	}
 	_ = w.repo.AppendEvent(ctx, task.ID, "system", message)
 	task.Phase, task.Status, task.Result = phase, status, result
-	if phase == "plan" {
-		return w.startSplitItem(ctx, task, options, run)
-	}
-	w.conversationStreams.publish(task.ID, ConversationUpdate{Type: "task_updated"})
-	return nil
+	return w.startSplitItem(ctx, task, options, run)
 }
 
 // A reviewed split item may legitimately reuse existing behavior without changing files.
@@ -507,7 +550,7 @@ func validateSplitRelease(result map[string]any) error {
 	return nil
 }
 
-func (w *Workflow) confirmSplitRelease(ctx context.Context, id string) error {
+func (w *Workflow) confirmSplitRelease(ctx context.Context, id string, options codex.TurnOptions) error {
 	run := w.conversationStreams.developmentRun(id)
 	run.mu.Lock()
 	defer run.mu.Unlock()
@@ -530,8 +573,17 @@ func (w *Workflow) confirmSplitRelease(ctx context.Context, id string) error {
 	if err := verifySplitBranches(ctx, repos, split.Repositories, splitDevelopmentBranches(task, split.Repositories)); err != nil {
 		return err
 	}
-	split.State = "releasing"
 	result := copyMap(task.Result)
+	// 旧版已进入待发布的拆分任务还没有总审查记录。
+	if !split.OverallApproved {
+		prepareOverallReview(result, split)
+		if err := w.repo.TransitionSplitTask(ctx, task, "code_review", "running", result); err != nil {
+			return err
+		}
+		task.Phase, task.Status, task.Result = "code_review", "running", result
+		return w.startSplitItem(ctx, task, options, run)
+	}
+	split.State = "releasing"
 	result[splitKey] = split
 	return w.beginRelease(ctx, task, result)
 }

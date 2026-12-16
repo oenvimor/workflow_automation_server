@@ -103,7 +103,7 @@ func (c *Workflow) CreateTask(w http.ResponseWriter, r *http.Request) {
 		}
 		options.ImagePaths = paths
 	}
-	t, err := c.service.Create(r.Context(), id, req.RepositoryPath, req.Requirement, req.ImplementationApproach, req.RequirementID, options, req.SplitMode)
+	t, err := c.service.CreateWithStartup(r.Context(), id, req.RepositoryPath, req.Requirement, req.ImplementationApproach, req.RequirementID, options, req.SplitMode, r.URL.Query().Get("early") == "true")
 	if err != nil {
 		if t.ID == "" {
 			removeMessageImages(options.ImagePaths)

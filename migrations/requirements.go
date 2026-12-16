@@ -19,3 +19,6 @@ var AddRequirementRichContent string
 
 //go:embed 010_archive_trash.sql
 var CreateArchiveTrash string
+
+//go:embed 014_requirement_ding_talk_project_url.sql
+var AddDingTalkProjectURL string

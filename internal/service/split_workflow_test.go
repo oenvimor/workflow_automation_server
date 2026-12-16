@@ -82,8 +82,8 @@ func TestSplitAdvancesWithoutReleasingAndRetainsHistory(t *testing.T) {
 	}
 	next["changes"], next["approvedPlan"] = []change{{File: "list.js"}}, "列表方案"
 	final, phase, status, err := advanceSplitResult(task, copyMap(next), &second)
-	if err != nil || phase != "release" || status != "waiting_user" {
-		t.Fatalf("expected explicit release gate; got %s/%s: %v", phase, status, err)
+	if err != nil || phase != "code_review" || status != "running" {
+		t.Fatalf("expected overall review; got %s/%s: %v", phase, status, err)
 	}
 	if validateSplitRelease(final) == nil {
 		t.Fatal("all items passed, but explicit release approval is still required")
@@ -109,6 +109,10 @@ type splitApprovalStore struct {
 
 func (s *splitApprovalStore) GetTask(context.Context, string) (domain.Task, error) {
 	return s.task, nil
+}
+func (s *splitApprovalStore) SetStatus(_ context.Context, _, status string) error {
+	s.task.Status = status
+	return nil
 }
 func (s *splitApprovalStore) AppendEvent(context.Context, string, string, string) error { return nil }
 func (s *splitApprovalStore) TransitionSplitTask(_ context.Context, _ domain.Task, phase, status string, result map[string]any) error {
@@ -152,11 +156,12 @@ func TestSplitRiskApprovalAndReleaseGuards(t *testing.T) {
 	}
 	current := 1
 	confirm := domain.ApprovalAction{Action: "confirm", SplitIndex: &current}
-	if err := workflow.Approve(ctx, "task", confirm, codex.TurnOptions{}); err != nil {
-		t.Fatal(err)
+	// 标题生成桩不支持会话，启动失败后应停在可重试的总审查阶段。
+	if err := workflow.Approve(ctx, "task", confirm, codex.TurnOptions{}); err == nil || store.task.Status != "codex_error" {
+		t.Fatalf("missing retryable review failure: %v", err)
 	}
-	if store.transitions != 1 || store.task.Phase != "release" || taskSplit(store.task).State != "ready_to_release" {
-		t.Fatalf("expected exactly one transition to release approval: %+v", store.task)
+	if store.transitions != 1 || store.task.Phase != "code_review" || taskSplit(store.task).State != "overall_review" {
+		t.Fatalf("expected exactly one transition to overall review: %+v", store.task)
 	}
 	if subject := strings.TrimSpace(gitTestRun(t, repo, "log", "-1", "--format=%s")); subject != "提交拆分子需求实现" {
 		t.Fatalf("approval advanced without committing the current child: subject=%q", subject)
@@ -164,9 +169,30 @@ func TestSplitRiskApprovalAndReleaseGuards(t *testing.T) {
 	if err := workflow.Approve(ctx, "task", confirm, codex.TurnOptions{}); err == nil {
 		t.Fatal("repeat risk approval triggered release")
 	}
+	store.task.Status = "running"
+	reviewStore := &recoveryStore{task: &store.task, statuses: map[string]string{}}
+	New(reviewStore).handleTurn("task", codex.TurnResult{Phase: "code_review", Status: "completed", Text: `WORKFLOW_EVENT: {"type":"review_complete","summary":"总审查","risks":[{"id":"r1","title":"回归风险","status":"accepted"}]}`})
+	if store.task.Phase != "risk_review" || store.task.Result["reviewSummary"] != "总审查" {
+		t.Fatalf("unexpected review: %+v", store.task)
+	}
+	if err := workflow.Approve(ctx, "task", confirm, codex.TurnOptions{}); err == nil {
+		t.Fatal("stale child confirmation approved overall review")
+	}
+	current = 2
+	if err := workflow.Approve(ctx, "task", confirm, codex.TurnOptions{}); err == nil {
+		t.Fatal("unresolved overall risk accepted")
+	}
+	confirm.RiskDecisions = []domain.RiskDecision{{RiskID: "r1", Action: "accept"}}
+	if err := workflow.Approve(ctx, "task", confirm, codex.TurnOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if store.task.Phase != "release" || store.task.Status != "waiting_user" || taskSplit(store.task).State != "ready_to_release" || !taskSplit(store.task).OverallApproved {
+		t.Fatal("missing explicit release approval")
+	}
 }
 
 func TestSplitNoChangeChildCanAdvanceOnlyWithCleanRepositories(t *testing.T) {
+	t.Setenv("CODEX_BIN", filepath.Join(t.TempDir(), "missing"))
 	for _, dirty := range []bool{false, true} {
 		t.Run(map[bool]string{false: "clean", true: "unreported changes"}[dirty], func(t *testing.T) {
 			repo := t.TempDir()
@@ -202,10 +228,10 @@ func TestSplitNoChangeChildCanAdvanceOnlyWithCleanRepositories(t *testing.T) {
 				}
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
+			if err == nil || store.task.Status != "codex_error" {
+				t.Fatalf("missing retryable review failure: %v", err)
 			}
-			if store.transitions != 1 || store.task.Phase != "release" || taskSplit(store.task).State != "ready_to_release" {
+			if store.transitions != 1 || store.task.Phase != "code_review" || taskSplit(store.task).State != "overall_review" {
 				t.Fatalf("clean no-change child did not advance: %+v", store.task)
 			}
 			if changes := releaseValue[[]change](store.task.Result["releaseChanges"]); len(changes) != 1 || changes[0].File != "first-child.txt" {
@@ -230,5 +256,42 @@ func TestSplitBranchNamingUsesOverallPlan(t *testing.T) {
 	}
 	if strings.Contains(context, "仅当前子需求细节") || strings.Contains(context, "当前项审批摘要") {
 		t.Fatal("branch naming used the current child plan")
+	}
+}
+
+func TestOverallReviewIncludesEachRepositoryStart(t *testing.T) {
+	base := t.TempDir()
+	split := sampleSplit()
+	split.Repositories = []string{"a", "b"}
+	for _, path := range split.Repositories {
+		gitTestInit(t, filepath.Join(base, path), true)
+	}
+	split.StartHeads = splitStartHeads(context.Background(), base)
+	task := domain.Task{Result: map[string]any{splitKey: split, "releaseChanges": []change{{File: "a/child.go"}}}}
+	prompt := overallReviewScope(task)
+	for _, path := range split.Repositories {
+		head := strings.TrimSpace(gitTestRun(t, filepath.Join(base, path), "rev-parse", "HEAD"))
+		if !strings.Contains(prompt, path+"\" 起点 "+head) {
+			t.Fatal(prompt)
+		}
+	}
+	if !strings.Contains(prompt, "a/child.go") || !strings.Contains(prompt, "查询通过") {
+		t.Fatal(prompt)
+	}
+}
+
+func TestLegacySplitRequiresOverallReview(t *testing.T) {
+	t.Setenv("CODEX_BIN", filepath.Join(t.TempDir(), "missing"))
+	repo := t.TempDir()
+	gitTestInit(t, repo, true)
+	split := sampleSplit()
+	split.Current, split.State = len(split.Items), "ready_to_release"
+	for i := range split.Items {
+		split.Items[i].Review = map[string]any{"approvedPlan": "方案"}
+	}
+	store := &splitApprovalStore{task: domain.Task{ID: "old", RepositoryPath: repo, Phase: "release", Status: "waiting_user", Result: map[string]any{splitKey: split, "developmentBranch": "main", "codeReviewResult": "旧子需求"}}}
+	err := New(store).Approve(context.Background(), "old", domain.ApprovalAction{Action: "start_split_release"}, codex.TurnOptions{})
+	if err == nil || store.task.Phase != "code_review" || taskSplit(store.task).State != "overall_review" || store.task.Result["codeReviewResult"] != nil || store.task.Status != "codex_error" {
+		t.Fatalf("legacy task bypassed review: %v %+v", err, store.task)
 	}
 }
