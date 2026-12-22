@@ -124,7 +124,7 @@ func (w *Workflow) startDeploymentRepair(ctx context.Context, task domain.Task, 
 	instructions := "按任务上下文中的用户确认意见修复测试部署失败，验证后提交开发结果供人工审核。此回合只做开发和本地验证。"
 	snapshot := w.developmentSnapshot(task.ID)
 	options.Mode = ""
-	if err := codex.SendWithOptions(task.CodexThreadID, developmentPrompt(task, instructions), w.callbacks(task.ID), options); err != nil {
+	if err := codex.SendWithOptions(task.CodexThreadID, developmentPrompt(task, instructions), w.call(ctx, task, "user", "retry", "deployment_repair"), options); err != nil {
 		return errors.Join(err, w.repo.SetPhaseAndResult(context.WithoutCancel(ctx), task.ID, "release", "release_failed", previous))
 	}
 	run.start(snapshot)

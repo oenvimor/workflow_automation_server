@@ -47,6 +47,11 @@ func (s *Store) purgeArchiveTrash(ctx context.Context, cutoff time.Time) error {
 			if err := tx.Where("task_id IN ?", ids).Delete(&eventRecord{}).Error; err != nil {
 				return err
 			}
+			for _, table := range []string{"codex_turn_usage", "codex_thread_usage_checkpoint"} {
+				if err := tx.Exec("DELETE FROM "+table+" WHERE task_id IN ?", ids).Error; err != nil {
+					return err
+				}
+			}
 			return tx.Where("id IN ?", ids).Delete(&taskRecord{}).Error
 		})
 		if err != nil || len(ids) < batchSize {

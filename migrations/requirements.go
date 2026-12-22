@@ -22,3 +22,9 @@ var CreateArchiveTrash string
 
 //go:embed 014_requirement_ding_talk_project_url.sql
 var AddDingTalkProjectURL string
+
+//go:embed 015_turn_usage.sql
+var CreateTurnUsage string
+
+//go:embed 015_thread_checkpoint.sql
+var CreateThreadCheckpoint string

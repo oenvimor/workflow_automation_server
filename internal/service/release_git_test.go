@@ -132,7 +132,12 @@ func TestTalkinReleaseStagesWholeTreeAndReturnsToFeature(t *testing.T) {
 		}
 	}
 	t.Setenv("CODEX_BIN", filepath.Join(dir, "codex"))
-	write(filepath.Join(dir, "codex"), "#!/bin/sh\ncase \"$PWD\" in */workflow-commit-message-*) ;; *) exit 1 ;; esac\ngrep -q '+latest value' || exit 1\nprintf '更新跟踪文件并添加新文件\\n'")
+	write(filepath.Join(dir, "codex"), `#!/bin/sh
+case "$PWD" in */workflow-commit-message-*) ;; *) exit 1 ;; esac
+[ "$6" = --model ] && [ "$7" = gpt-5.6-luna ] && [ "$8" = -c ] &&
+  [ "$9" = 'model_reasoning_effort="low"' ] || exit 1
+grep -q '+latest value' || exit 1
+printf '更新跟踪文件并添加新文件\n'`)
 	run(dir, "init", "--bare", remote)
 	run(dir, "init", "-b", "dev", repo)
 	run(repo, "config", "user.name", "Release Test")
@@ -200,6 +205,24 @@ func TestTalkinReleaseStagesWholeTreeAndReturnsToFeature(t *testing.T) {
 	actions := strings.Join(progress, "|")
 	if !strings.Contains(actions, "切换到 dev|同步本地 dev|合入 dev|推送已合并的 dev|切回原开发分支 feature") {
 		t.Fatalf("unexpected action order: %s", actions)
+	}
+}
+
+func TestCommitMessageUsesLowestAvailableModelAndEffort(t *testing.T) {
+	efforts := func(values ...string) []any {
+		options := make([]any, 0, len(values))
+		for _, value := range values {
+			options = append(options, map[string]any{"reasoningEffort": value})
+		}
+		return options
+	}
+	models := []map[string]any{
+		{"model": "gpt-6.3-astra", "supportedReasoningEfforts": efforts("low", "medium", "high")},
+		{"id": "gpt-6-luna", "supportedReasoningEfforts": efforts("minimal", "low", "high")},
+		{"model": "gpt-5.6-luna", "hidden": true, "supportedReasoningEfforts": efforts("low")},
+	}
+	if model, effort := commitMessageModel(models); model != "gpt-6-luna" || effort != "minimal" {
+		t.Fatalf("got %s / %s", model, effort)
 	}
 }
 

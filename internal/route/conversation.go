@@ -8,6 +8,7 @@ import (
 
 // 任务会话与执行控制
 func registerConversationRoutes(mux *http.ServeMux, workflow *controller.Workflow) {
+	mux.HandleFunc("GET /api/tasks/usage", workflow.TaskUsage)
 	mux.HandleFunc("GET /api/tasks/conversation", workflow.Conversation)                // 读取任务关联的 Codex 会话记录。
 	mux.HandleFunc("GET /api/tasks/conversation/images", workflow.MessageImage)         // 获取任务会话中的指定图片。
 	mux.HandleFunc("GET /api/tasks/conversation/events", workflow.ConversationEvents)   // 通过 SSE 订阅任务会话的实时事件。

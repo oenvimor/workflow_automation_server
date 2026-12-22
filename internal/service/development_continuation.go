@@ -27,31 +27,31 @@ func developmentPrompt(task domain.Task, message string) string {
 func buildDevelopmentPrompt(task domain.Task, message string, reuseChildContext bool) string {
 	plan, _ := task.Result["approvedPlan"].(string)
 	if strings.TrimSpace(plan) == "" {
-		plan = "No approved plan is stored in the workbench. Recover the approved scope from this session."
+		plan = "工作台未保存已审核方案。请从本会话中恢复已批准的工作范围。"
 	}
 	var state strings.Builder
 	if message == developmentContinuationPrompt && task.CodexThreadID != "" {
-		state.WriteString("Resume the same approved scope and latest revisions in this conversation.\n")
+		state.WriteString("在本会话中继续执行相同的已批准范围和最新修订要求。\n")
 	} else {
 		state.WriteString(splitScope(task))
 		if !reuseChildContext {
 			state.WriteString("\n" + initialPlanContext(task.Description, task.ImplementationApproach))
 		}
-		fmt.Fprintf(&state, "\nApproved plan:\n%s", plan)
+		fmt.Fprintf(&state, "\n已审核方案：\n%s", plan)
 	}
 	if repair, ok := task.Result["deploymentRepairInstructions"].(string); ok && repair != "" && repair != message {
-		fmt.Fprintf(&state, "\nCurrent development scope is limited to repairing the failed deployment. Follow the user's approved repair instructions:\n%s\n", repair)
+		fmt.Fprintf(&state, "\n当前开发范围仅限修复失败的部署。遵循用户已批准的修复指示：\n%s\n", repair)
 	}
 	if revision, ok := task.Result["developmentRevision"].(string); ok && revision != "" {
-		fmt.Fprintf(&state, "\nLatest requested revision (takes precedence over conflicting parts of the plan):\n%s", revision)
+		fmt.Fprintf(&state, "\n最新修改要求（与方案冲突的部分以此要求为准）：\n%s", revision)
 	}
 	if task.Result["postCompletionRevision"] == true {
-		state.WriteString("\nThis change reopens a completed task. Set apiChange in the development_complete event to true if this change requires API documentation updates.\n")
+		state.WriteString("\n本次修改重新开启了已完成的任务。如果需要更新 API 文档，请在 development_complete 事件中将 apiChange 设为 true。\n")
 	}
 	if checkpoint, ok := task.Result["developmentCheckpoint"].(map[string]any); ok {
-		fmt.Fprintf(&state, "\nPrevious checkpoint: %s\nSuggested next action: %s", checkpoint["summary"], checkpoint["nextAction"])
+		fmt.Fprintf(&state, "\n上一检查点：%s\n建议的下一步：%s", checkpoint["summary"], checkpoint["nextAction"])
 		if checks, ok := checkpoint["checks"].([]any); ok && len(checks) > 0 {
-			fmt.Fprintf(&state, "\nPrevious verification: %v", checks)
+			fmt.Fprintf(&state, "\n此前的验证结果：%v", checks)
 		}
 	}
 	// Insert context before the request so the UI still shows the original user text.
@@ -136,7 +136,7 @@ func (w *Workflow) beginDevelopmentRevision(ctx context.Context, task domain.Tas
 	}
 	snapshot := w.developmentSnapshot(task.ID)
 	_ = w.repo.AppendEvent(ctx, task.ID, "system", "收到明确修改意见，重新进入开发")
-	if err := codex.Send(task.CodexThreadID, developmentPrompt(task, developmentRevisionPrompt), w.callbacks(task.ID)); err != nil {
+	if err := codex.Send(task.CodexThreadID, developmentPrompt(task, developmentRevisionPrompt), w.call(ctx, task, "automatic", "workflow_advance", "revision_requested")); err != nil {
 		run.remaining = 0
 		log.Printf("start development revision task_id=%s err=%v", task.ID, err)
 		saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -203,7 +203,9 @@ func (w *Workflow) continueDevelopment(ctx context.Context, task domain.Task, ru
 	}
 	_ = w.repo.AppendEvent(ctx, task.ID, "system", message)
 
-	if err := codex.Send(task.CodexThreadID, developmentPrompt(task, developmentContinuationPrompt), w.callbacks(task.ID)); err != nil {
+	cb := w.call(ctx, task, "automatic", "development_continuation", "development_incomplete")
+	cb.Usage.Attempt, cb.Usage.Progressed = attempt, &progressed
+	if err := codex.Send(task.CodexThreadID, developmentPrompt(task, developmentContinuationPrompt), cb); err != nil {
 		run.remaining = 0
 		log.Printf("continue development task_id=%s attempt=%d err=%v", task.ID, attempt, err)
 		// Sending can consume most of the completion callback's timeout.

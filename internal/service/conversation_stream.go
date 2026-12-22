@@ -70,6 +70,20 @@ func (h *conversationHub) publish(taskID string, update ConversationUpdate) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	if update.Type == "usage_changed" {
+		// 诊断刷新允许合并或丢弃，不能挤掉业务流或为已关闭任务创建会话。
+		if state := h.tasks[taskID]; state != nil {
+			for ch := range state.subscribers {
+				if len(ch) < cap(ch)/2 {
+					select {
+					case ch <- update:
+					default:
+					}
+				}
+			}
+		}
+		return
+	}
 	state := h.state(taskID)
 	switch update.Type {
 	case "turn_started", "turn_completed", "process_exited":

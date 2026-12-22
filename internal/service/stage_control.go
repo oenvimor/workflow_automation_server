@@ -29,6 +29,11 @@ func (w *Workflow) controlPhase(ctx context.Context, id string, action domain.Ap
 		return errors.New("当前阶段正在执行或已变化，请刷新后再操作")
 	}
 	if action.Action == "retry_phase" {
+		if task.Status == "ready" {
+			ctx = withTrigger(ctx, "user", "stage_control", "stage_start")
+		} else {
+			ctx = withTrigger(ctx, "user", "retry", "retry_phase")
+		}
 		return w.retryPhase(ctx, task, options, run)
 	}
 
@@ -93,7 +98,7 @@ func (w *Workflow) controlPhase(ctx context.Context, id string, action domain.Ap
 	eventErr := w.repo.AppendEvent(ctx, id, "system", "用户已跳过阶段："+action.Comment)
 	if status == "ready" {
 		task.Phase, task.Status, task.Result = next, status, result
-		return errors.Join(eventErr, w.retryPhase(ctx, task, options, run))
+		return errors.Join(eventErr, w.retryPhase(withTrigger(ctx, "user", "stage_control", "skip_then_start"), task, options, run))
 	}
 	return eventErr
 }
@@ -184,7 +189,7 @@ func (w *Workflow) startCodexPhase(ctx context.Context, task domain.Task, option
 			snapshot = w.developmentSnapshot(task.ID)
 		}
 	}
-	if err := codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(task.ID), options); err != nil {
+	if err := codex.SendWithOptions(task.CodexThreadID, prompt, w.call(ctx, task, "user", "approval", "phase_approved"), options); err != nil {
 		if phase == "plan" {
 			w.conversationStreams.clearPlanTurn(task.ID)
 		}

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"workflow-automation/internal/diagnostics"
 )
 
 type response struct {
@@ -66,6 +67,8 @@ func (e *turnError) failure(status string) string {
 }
 
 type Callbacks struct {
+	Usage               diagnostics.Context
+	UsageSink           func(diagnostics.Event)
 	OnExited            func()
 	OnRestarting        func(bool)
 	OnStep              func(Step)
@@ -115,6 +118,7 @@ type Activity struct {
 var configurationMu sync.RWMutex
 
 type TurnOptions struct {
+	RawInput        bool       `json:"-"`
 	Documents       []Document `json:"-"`
 	ImagePaths      []string   `json:"-"`
 	Mode            string     `json:"mode,omitempty"`
@@ -153,33 +157,34 @@ func sortModelsByVersion(models []map[string]any) {
 }
 
 type process struct {
+	usage                 observer
 	threadID              string
 	turnTokens            map[string]int64
 	turnCachedInputTokens map[string]int64
-	lastCachedInputTotal  *int64
+	cacheCheckpoint       diagnostics.Checkpoint
 	turnQuota             map[string]int32
 	turnQuotaStart        map[string]RateLimitWindow
 	pendingQuota          *RateLimitWindow
-	lastTokenTotal        int64
-	cmd                   *exec.Cmd
-	input                 io.WriteCloser
-	mu                    sync.Mutex
-	writeMu               sync.Mutex
-	sendMu                sync.Mutex
-	waiters               map[string]chan response
-	seq                   int
-	done                  chan struct{}
-	notifications         chan response
-	callbacks             Callbacks
-	turnOptions           TurnOptions
-	activeTurnID          string
-	activePhase           string
-	reconnectAttempt      int
-	streamItemID          string
-	lastCompletedTurnID   string
-	closing               bool
-	lastEventSummary      string
-	pendingUserInput      map[string]response
+
+	cmd                 *exec.Cmd
+	input               io.WriteCloser
+	mu                  sync.Mutex
+	writeMu             sync.Mutex
+	sendMu              sync.Mutex
+	waiters             map[string]chan response
+	seq                 int
+	done                chan struct{}
+	notifications       chan response
+	callbacks           Callbacks
+	turnOptions         TurnOptions
+	activeTurnID        string
+	activePhase         string
+	reconnectAttempt    int
+	streamItemID        string
+	lastCompletedTurnID string
+	closing             bool
+	lastEventSummary    string
+	pendingUserInput    map[string]response
 }
 
 var registry = struct {
@@ -231,6 +236,7 @@ func Start(cwd string, callbacks Callbacks) (string, error) {
 		return "", errors.New("app-server 未返回 thread id")
 	}
 	threadID := result.Thread.ID
+	p.usage.initialize(threadID, "start", raw)
 	p.threadID = threadID
 	registry.Lock()
 	registry.threads[threadID] = p
@@ -328,7 +334,7 @@ func SteerActive(threadID, message string, options TurnOptions) error {
 	if turnID == "" {
 		return errors.New("The Codex turn has finished. Send the message again to start a new turn.")
 	}
-	return p.steer(threadID, turnID, appendDocuments(message, options.Documents), options.ImagePaths)
+	return p.steer(threadID, turnID, appendDocuments(message, options.Documents), options.ImagePaths, options.Documents)
 }
 
 func Models() ([]map[string]any, error) {
@@ -450,11 +456,13 @@ func SendWithOptions(threadID, prompt string, callbacks Callbacks, options TurnO
 			p.close()
 			return fmt.Errorf("获取 Codex 默认模型失败：%w", err)
 		}
-		if _, err = p.request("thread/resume", map[string]any{"threadId": threadID, "approvalPolicy": "never", "sandbox": "danger-full-access"}); err != nil {
+		raw, err := p.request("thread/resume", map[string]any{"threadId": threadID, "approvalPolicy": "never", "sandbox": "danger-full-access"})
+		if err != nil {
 			p.close()
 			return fmt.Errorf("恢复 Codex 会话失败：%w", err)
 		}
 		p.threadID = threadID
+		p.usage.initialize(threadID, "resume", raw)
 		registry.Lock()
 		registry.threads[threadID] = p
 		registry.Unlock()
@@ -463,7 +471,7 @@ func SendWithOptions(threadID, prompt string, callbacks Callbacks, options TurnO
 	defer p.sendMu.Unlock()
 	p.mu.Lock()
 	turnID, activePhase := p.activeTurnID, p.activePhase
-	if turnID != "" && promptPhase(prompt) != activePhase {
+	if turnID != "" && options.phase(prompt) != activePhase {
 		p.mu.Unlock()
 		return errors.New("请等待当前 Codex 回合结束，再使用新的工作模式")
 	}
@@ -481,13 +489,14 @@ func SendWithOptions(threadID, prompt string, callbacks Callbacks, options TurnO
 		next.ServiceTier = options.ServiceTier
 	}
 	if turnID != "" {
-		if err := p.steer(threadID, turnID, appendDocuments(prompt, options.Documents), options.ImagePaths); err == nil {
+		if err := p.steer(threadID, turnID, appendDocuments(prompt, options.Documents), options.ImagePaths, options.Documents); err == nil {
 			p.turnOptions = next
 			return nil
 		} else if p.currentTurnID() == turnID {
 			return err
 		}
 	}
+	next.RawInput = options.RawInput
 	next.Documents = options.Documents
 	next.ImagePaths = options.ImagePaths
 	if p.threadID != "" {
@@ -1031,57 +1040,9 @@ func (p *process) respondServerError(id json.RawMessage, code int, message strin
 }
 
 func (p *process) handleNotification(msg response) {
+	p.usage.observe(msg)
 	if msg.Method == "thread/tokenUsage/updated" {
-		var event struct {
-			TurnID     string `json:"turnId"`
-			TokenUsage struct {
-				Total struct {
-					TotalTokens       int64  `json:"totalTokens"`
-					CachedInputTokens *int64 `json:"cachedInputTokens"`
-				} `json:"total"`
-				Last struct {
-					TotalTokens       int64  `json:"totalTokens"`
-					CachedInputTokens *int64 `json:"cachedInputTokens"`
-				} `json:"last"`
-			} `json:"tokenUsage"`
-		}
-		if json.Unmarshal(msg.Params, &event) == nil {
-			p.mu.Lock()
-			if p.turnTokens == nil {
-				p.turnTokens = make(map[string]int64)
-			}
-			increment := event.TokenUsage.Total.TotalTokens - p.lastTokenTotal
-			if p.lastTokenTotal == 0 {
-				increment = event.TokenUsage.Last.TotalTokens
-			}
-			id := event.TurnID
-			if id == "" {
-				id = p.activeTurnID
-			}
-			if increment > 0 && id != "" {
-				p.turnTokens[id] += increment
-			}
-			if total := event.TokenUsage.Total.CachedInputTokens; total != nil {
-				var increment *int64
-				if p.lastCachedInputTotal == nil || *total < *p.lastCachedInputTotal {
-					increment = event.TokenUsage.Last.CachedInputTokens
-				} else {
-					delta := *total - *p.lastCachedInputTotal
-					increment = &delta
-				}
-				if id != "" && increment != nil {
-					if p.turnCachedInputTokens == nil {
-						p.turnCachedInputTokens = make(map[string]int64)
-					}
-					p.turnCachedInputTokens[id] += *increment
-				}
-				p.lastCachedInputTotal = total
-			}
-			if event.TokenUsage.Total.TotalTokens > p.lastTokenTotal {
-				p.lastTokenTotal = event.TokenUsage.Total.TotalTokens
-			}
-			p.mu.Unlock()
-		}
+		p.cacheSample(msg.Params)
 		return
 	}
 	if msg.Method == "serverRequest/resolved" {
@@ -1242,13 +1203,16 @@ func (p *process) handleNotification(msg response) {
 		return
 	}
 	var text, finalSummary string
-	var finalParts []string
+	var finalParts, planParts []string
 	for _, item := range params.Turn.Items {
 		if item.Type == "agentMessage" || item.Type == "plan" {
 			if text != "" {
 				text += "\n"
 			}
 			text += item.Text
+			if item.Type == "plan" && item.Text != "" {
+				planParts = append(planParts, item.Text)
+			}
 			if item.Type == "agentMessage" && item.Phase != "commentary" {
 				finalSummary = item.Text
 				if item.Phase == "final_answer" {
@@ -1259,6 +1223,8 @@ func (p *process) handleNotification(msg response) {
 	}
 	if len(finalParts) != 0 {
 		finalSummary = strings.Join(finalParts, "\n\n")
+	} else if finalSummary == "" && len(planParts) != 0 {
+		finalSummary = strings.Join(planParts, "\n\n")
 	}
 	result := TurnResult{
 		TurnID:  completedTurnID,
@@ -1378,23 +1344,31 @@ func turnInput(prompt string, imagePaths []string) []map[string]any {
 }
 
 func (p *process) turn(threadID, prompt string, options TurnOptions) error {
-	params := map[string]any{"threadId": threadID, "approvalPolicy": "never", "sandboxPolicy": map[string]any{"type": "dangerFullAccess"}, "input": turnInput(appendDocuments(prompt, options.Documents), options.ImagePaths)}
+	text := appendDocuments(prompt, options.Documents)
+	params := map[string]any{"threadId": threadID, "approvalPolicy": "never", "sandboxPolicy": map[string]any{"type": "dangerFullAccess"}, "input": turnInput(text, options.ImagePaths)}
 	if options.ServiceTier != "" {
 		params["serviceTier"] = options.ServiceTier
 	}
-	phase := promptPhase(prompt)
+	phase := options.phase(prompt)
 	p.mu.Lock()
 	p.activePhase = phase
+	cb := p.callbacks
 	p.mu.Unlock()
 	settings := map[string]any{"model": options.Model}
 	if options.ReasoningEffort != "" {
 		settings["reasoning_effort"] = options.ReasoningEffort
 	}
-	params["collaborationMode"] = map[string]any{"mode": "default", "settings": settings}
+	mode := "default"
+	if phase == "plan" || phase == "development_plan" {
+		mode = "plan"
+	}
+	params["collaborationMode"] = map[string]any{"mode": mode, "settings": settings}
 
 	log.Printf("codex app-server: stage=turn_start started thread_id=%s phase=%q model=%q reasoning_effort=%q service_tier=%q", threadID, phase, options.Model, options.ReasoningEffort, options.ServiceTier)
+	p.usage.prepare(cb, phase, text, options)
 	raw, err := p.request("turn/start", params)
 	if err != nil {
+		p.usage.accepted("")
 		log.Printf("codex app-server: stage=turn_start failed thread_id=%s phase=%q err=%v", threadID, phase, err)
 		return fmt.Errorf("提交 Codex 指令失败：%w", err)
 	}
@@ -1410,11 +1384,12 @@ func (p *process) turn(threadID, prompt string, options TurnOptions) error {
 		}
 		p.mu.Unlock()
 	}
+	p.usage.accepted(result.Turn.ID)
 	log.Printf("codex app-server: stage=turn_start accepted thread_id=%s phase=%q", threadID, phase)
 	return nil
 }
 
-func (p *process) steer(threadID, turnID, prompt string, imagePaths []string) error {
+func (p *process) steer(threadID, turnID, prompt string, imagePaths []string, docs []Document) error {
 	params := map[string]any{
 		"threadId":       threadID,
 		"expectedTurnId": turnID,
@@ -1434,6 +1409,7 @@ func (p *process) steer(threadID, turnID, prompt string, imagePaths []string) er
 		p.activeTurnID = result.TurnID
 		p.mu.Unlock()
 	}
+	p.usage.steer(turnID, prompt, docs, imagePaths)
 	log.Printf("codex app-server: stage=turn_steer accepted thread_id=%s turn_id=%s", threadID, turnID)
 	return nil
 }
@@ -1444,12 +1420,46 @@ func (p *process) currentTurnID() string {
 	return p.activeTurnID
 }
 
+func (options TurnOptions) phase(prompt string) string {
+	if options.RawInput {
+		return ""
+	}
+	return promptPhase(prompt)
+}
+
 func promptPhase(prompt string) string {
-	instructions, _, _ := strings.Cut(prompt, "\nUser request or context:\n")
+	instructions, _, _ := strings.Cut(prompt, "\n用户请求或上下文：\n")
 	for _, line := range strings.Split(instructions, "\n") {
-		if phase, ok := strings.CutPrefix(line, "Phase: "); ok {
-			name, _, _ := strings.Cut(phase, ".")
-			return name
+		if phase, ok := strings.CutPrefix(line, "工作流阶段："); ok {
+			name, _, _ := strings.Cut(phase, "。")
+			switch name {
+			case "方案规划":
+				return "plan"
+			case "方案问答":
+				return "plan_qa"
+			case "开发方案讨论":
+				return "development_plan"
+			case "开发实施":
+				return "development"
+			case "代码审查":
+				return "code_review"
+			case "问题修复":
+				return "fix"
+			case "开发结果复核":
+				return "dev_review"
+			case "风险复核":
+				return "risk_review"
+			case "发布问答":
+				return "release_qa"
+			case "完成后问答":
+				return "completed_qa"
+			case "发布冲突处理":
+				return "release_conflict"
+			case "Apifox 文档更新":
+				return "release_apifox"
+			case "SQL 迁移":
+				return "sql_migration"
+			}
 		}
 	}
 	return ""

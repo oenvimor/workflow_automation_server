@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"workflow-automation/internal/diagnostics"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -19,7 +21,8 @@ import (
 )
 
 type Workflow struct {
-	service *service.Workflow
+	service   *service.Workflow
+	assistant assistantSession
 }
 
 func (c *Workflow) DeploymentLog(w http.ResponseWriter, r *http.Request) {
@@ -499,4 +502,25 @@ type responseEnvelope struct {
 	Data   any    `json:"data"`
 	Msg    string `json:"msg"`
 	Detail string `json:"detail"`
+}
+
+func (c *Workflow) TaskUsage(w http.ResponseWriter, r *http.Request) {
+	id := taskIDFromQuery(w, r)
+	if id == "" {
+		return
+	}
+	q := r.URL.Query()
+	cursor, _ := strconv.Atoi(q.Get("cursor"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	report, err := c.service.TaskUsage(r.Context(), id, diagnostics.Filter{Phase: q.Get("phase"), Source: q.Get("source"), Initiator: q.Get("initiator"), TurnID: q.Get("turnId"), Cursor: cursor, Limit: limit})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		writeError(w, 404, "not_found", "任务不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, 503, "usage_unavailable", "暂时无法读取用量")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, report)
 }

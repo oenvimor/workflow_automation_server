@@ -64,11 +64,11 @@ func TestTurnSendsReasoningEffortWithCollaborationMode(t *testing.T) {
 		ReasoningEffort: "max",
 		ServiceTier:     "priority",
 	}
-	if err := SendWithOptions(threadID, "Phase: plan.", Callbacks{}, options); err != nil {
+	if err := SendWithOptions(threadID, "工作流阶段：方案规划。", Callbacks{}, options); err != nil {
 		t.Fatal(err)
 	}
 	mode := request.Params.CollaborationMode
-	if request.Method != "turn/start" || mode.Mode != "default" || mode.Settings["model"] != "gpt-6.2-sol" ||
+	if request.Method != "turn/start" || mode.Mode != "plan" || mode.Settings["model"] != "gpt-6.2-sol" ||
 		mode.Settings["reasoning_effort"] != "max" || request.Params.ServiceTier != "priority" {
 		t.Fatalf("unexpected Plan turn parameters: %+v", request.Params)
 	}
@@ -78,23 +78,23 @@ func TestTurnSendsReasoningEffortWithCollaborationMode(t *testing.T) {
 	}
 
 	prompt, names := splitDocuments(request.Params.Input[0]["text"])
-	if prompt != "Phase: plan." || len(names) != 1 || names[0] != "报告.docx" ||
+	if prompt != "工作流阶段：方案规划。" || len(names) != 1 || names[0] != "报告.docx" ||
 		request.Params.Input[0]["text"] != appendDocuments(prompt, options.Documents) {
 		t.Fatalf("document content was not passed to Codex: %+v", request.Params.Input)
 	}
 
-	if err := Send(threadID, "Phase: development.", Callbacks{}); err != nil {
+	if err := Send(threadID, "工作流阶段：开发实施。", Callbacks{}); err != nil {
 		t.Fatal(err)
 	}
 	mode = request.Params.CollaborationMode
 	if mode.Mode != "default" || mode.Settings["reasoning_effort"] != "max" {
 		t.Fatalf("follow-up turn lost its reasoning effort: %+v", mode)
 	}
-	if len(request.Params.Input) != 1 || request.Params.Input[0]["text"] != "Phase: development." {
+	if len(request.Params.Input) != 1 || request.Params.Input[0]["text"] != "工作流阶段：开发实施。" {
 		t.Fatalf("previous attachment leaked into next turn: %+v", request.Params.Input)
 	}
 
-	if err := SendWithOptions(threadID, "Phase: development.", Callbacks{}, TurnOptions{
+	if err := SendWithOptions(threadID, "工作流阶段：开发实施。", Callbacks{}, TurnOptions{
 		Model:       "gpt-6-luna",
 		ServiceTier: "default",
 	}); err != nil {

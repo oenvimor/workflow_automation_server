@@ -407,7 +407,7 @@ func (w *Workflow) completeSplitItem(ctx context.Context, task domain.Task, resu
 	}
 	_ = w.repo.AppendEvent(ctx, task.ID, "system", message)
 	task.Phase, task.Status, task.Result = phase, status, result
-	return w.startSplitItem(ctx, task, options, run)
+	return w.startSplitItem(withTrigger(ctx, "automatic", "workflow_advance", "next_split_item"), task, options, run)
 }
 
 // A reviewed split item may legitimately reuse existing behavior without changing files.

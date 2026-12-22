@@ -125,7 +125,7 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 	}); err != nil {
 		return err
 	}
-	return applyMigration(db, 14, func(tx *gorm.DB) error {
+	if err := applyMigration(db, 14, func(tx *gorm.DB) error {
 		var columns int64
 		if err := tx.Raw("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?", requirementTable, "ding_talk_project_url").Scan(&columns).Error; err != nil {
 			return err
@@ -134,6 +134,14 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 			return nil
 		}
 		return tx.Exec(migrations.AddDingTalkProjectURL).Error
+	}); err != nil {
+		return err
+	}
+	return applyMigration(db, 15, func(tx *gorm.DB) error {
+		if err := tx.Exec(migrations.CreateTurnUsage).Error; err != nil {
+			return err
+		}
+		return tx.Exec(migrations.CreateThreadCheckpoint).Error
 	})
 }
 

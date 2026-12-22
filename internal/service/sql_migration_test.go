@@ -33,7 +33,7 @@ func TestSQLMigrationConfirmationTracksCurrentFileContents(t *testing.T) {
 		t.Fatalf("迁移预览不正确: %#v, %v", preview, err)
 	}
 	prompt := sqlMigrationPrompt(preview)
-	for _, part := range []string{"Phase: sql_migration.", "connection=test", "-- first version"} {
+	for _, part := range []string{"工作流阶段：SQL 迁移。", "connection=test", "-- first version"} {
 		if !strings.Contains(prompt, part) {
 			t.Fatalf("迁移回合缺少 %q", part)
 		}

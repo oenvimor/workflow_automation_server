@@ -18,10 +18,12 @@ import (
 	"github.com/google/uuid"
 	"workflow-automation/internal/codex"
 	"workflow-automation/internal/data"
+	"workflow-automation/internal/diagnostics"
 	"workflow-automation/internal/domain"
 )
 
 type Workflow struct {
+	usage               *diagnostics.Queue
 	repo                data.WorkflowStore
 	conversationStreams *conversationHub
 }
@@ -34,10 +36,14 @@ func (e *PersistenceError) Error() string { return "MySQL persistence failed: " 
 func (e *PersistenceError) Unwrap() error { return e.Err }
 
 func New(repo data.WorkflowStore) *Workflow {
-	return &Workflow{
+	w := &Workflow{
 		repo:                repo,
 		conversationStreams: newConversationHub(),
 	}
+	if store, ok := repo.(diagnostics.Store); ok {
+		w.usage = diagnostics.NewQueue(store, func(id string) { w.conversationStreams.publish(id, ConversationUpdate{Type: "usage_changed"}) })
+	}
+	return w
 }
 
 // RecoverPausedTasks runs at startup, before accepting new task requests.
@@ -247,6 +253,12 @@ func (w *Workflow) CreateWithStartup(ctx context.Context, id, path, requirement,
 }
 
 func (w *Workflow) startCreatedTask(ctx context.Context, task domain.Task, options codex.TurnOptions) (domain.Task, error) {
+	if options.Model == "" {
+		options.Model = "gpt-6.2-sol"
+		if options.ReasoningEffort == "" {
+			options.ReasoningEffort = "medium"
+		}
+	}
 	path, requirement, implementationApproach := task.RepositoryPath, task.Description, task.ImplementationApproach
 	// 已落库任务的启动不依赖浏览器连接。
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
@@ -278,7 +290,9 @@ func (w *Workflow) startCreatedTask(ctx context.Context, task domain.Task, optio
 			log.Printf("task create: task_id=%s stage=persist_codex_thread complete", task.ID)
 			log.Printf("task create: task_id=%s stage=send_initial_prompt started thread_id=%s", task.ID, thread)
 			w.conversationStreams.markPlanTurn(task.ID)
-			if err = codex.SendWithOptions(thread, taskPlanPrompt(task, initialPlanContext(requirement, implementationApproach)), w.callbacks(task.ID), options); err != nil {
+			prompt := taskPlanPrompt(task, initialPlanContext(requirement, implementationApproach))
+			prompt = strings.Replace(prompt, userRequestHeader, "\n"+firstPlanQuestionInstruction+userRequestHeader, 1)
+			if err = codex.SendWithOptions(thread, prompt, w.call(ctx, task, "user", "user_request", "task_created"), options); err != nil {
 				w.conversationStreams.clearPlanTurn(task.ID)
 				log.Printf("task create: task_id=%s stage=send_initial_prompt failed err=%v", task.ID, err)
 				if updateErr := w.repo.SetStatus(ctx, task.ID, "codex_error"); updateErr != nil {
@@ -605,7 +619,7 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 		if !canDiscussRelease(task) || codex.IsActive(task.CodexThreadID) {
 			return errors.New("发布步骤或 Codex 正在执行，请等待后再发送消息")
 		}
-		callbacks := w.callbacks(id)
+		callbacks := w.call(ctx, task, "user", "user_request", "follow_up")
 		callbacks.OnTurnStarted = func() {
 			w.conversationStreams.publish(id, ConversationUpdate{Type: "turn_started"})
 		}
@@ -640,7 +654,7 @@ func (w *Workflow) Send(ctx context.Context, id, message string, options codex.T
 		prompt = developmentPrompt(task, message)
 		snapshot = w.developmentSnapshot(id)
 	}
-	if err := codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options); err != nil {
+	if err := codex.SendWithOptions(task.CodexThreadID, prompt, w.call(ctx, task, "user", "user_request", "follow_up"), options); err != nil {
 		if phase == "plan" {
 			w.conversationStreams.clearPlanTurn(id)
 		}
@@ -700,9 +714,9 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			if messages[i].Role != "user" {
 				continue
 			}
-			instructions, _, _ := strings.Cut(messages[i].Text, "\nUser request or context:\n")
-			if strings.Contains(instructions, "\nPhase: "+planQAPhase+".") {
-				return errors.New("默认问答无法提交方案，请切回 Plan 模式")
+			instructions, _, _ := strings.Cut(messages[i].Text, userRequestHeader)
+			if strings.Contains(instructions, "\n工作流阶段："+workflowPhaseLabel(planQAPhase)+"。") {
+				return errors.New("默认问答无法提交方案，请切回方案模式")
 			}
 			break
 		}
@@ -795,7 +809,7 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 			w.conversationStreams.publish(id, ConversationUpdate{Type: "task_updated"})
 			w.conversationStreams.markPlanTurn(id)
 			prompt := taskPlanPrompt(task, "请根据以下审核意见调整方案：\n"+action.Comment+"\n\n调整完成后请输出完整新版方案，并在末尾发出 plan_ready 事件以重新提交审核。")
-			if err = codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options); err != nil {
+			if err = codex.SendWithOptions(task.CodexThreadID, prompt, w.call(ctx, task, "user", "approval", "plan_revision"), options); err != nil {
 				w.conversationStreams.clearPlanTurn(id)
 				_ = w.repo.SetStatus(ctx, id, "codex_error")
 				return err
@@ -860,7 +874,7 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 				return err
 			}
 			prompt := workflowPrompt("fix", splitScope(task)+"本轮风险整改意见：\n"+strings.Join(fixes, "\n\n"))
-			if err := codex.SendWithOptions(task.CodexThreadID, prompt, w.callbacks(id), options); err != nil {
+			if err := codex.SendWithOptions(task.CodexThreadID, prompt, w.call(ctx, task, "user", "approval", "risk_fix"), options); err != nil {
 				return errors.Join(err, w.repo.SetPhaseAndResult(context.WithoutCancel(ctx), id, "risk_review", task.Status, task.Result))
 			}
 			return nil
@@ -897,7 +911,7 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 				if err = w.repo.SetPhase(ctx, id, "development", "running"); err != nil {
 					return err
 				}
-				return codex.Send(task.CodexThreadID, workflowPrompt("fix", splitScope(task)+fmt.Sprintf("风险 %s：%s\n位置：%s\n影响：%s\n整改要求：%s", action.RiskID, riskTitle(risks, action.RiskID), riskLocation(risks, action.RiskID), riskImpact(risks, action.RiskID), action.Comment)), w.callbacks(id))
+				return codex.Send(task.CodexThreadID, workflowPrompt("fix", splitScope(task)+fmt.Sprintf("风险 %s：%s\n位置：%s\n影响：%s\n整改要求：%s", action.RiskID, riskTitle(risks, action.RiskID), riskLocation(risks, action.RiskID), riskImpact(risks, action.RiskID), action.Comment)), w.call(ctx, task, "user", "approval", "risk_fix"))
 			}
 			return nil
 		case "confirm":
@@ -974,6 +988,9 @@ func (w *Workflow) Approve(ctx context.Context, id string, action domain.Approva
 		}
 		if action.Action == "deploy_default" || action.Action == "deploy_with_args" {
 			return w.approveDeployment(ctx, task, action)
+		}
+		if action.Action == "retry" {
+			ctx = withTrigger(ctx, "user", "retry", "release_retry")
 		}
 		if action.Action == "retry" && task.Status == "waiting_user" && task.Result["releaseConflict"] != nil {
 			if err := w.startReleaseConflict(ctx, task, action.Comment); err != nil {
@@ -1369,8 +1386,8 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 		}
 		if task.Phase == "plan" || task.Phase == "dev_review" || task.Phase == "risk_review" {
 			if task.Phase == "plan" && w.conversationStreams.beginPlanContinuation(taskID) {
-				prompt := "请完成 Plan 讨论并给出方案。优先使用用户已提供的信息和合理、明确标注的假设，不要继续泛泛分析、只复述当前进度或承诺稍后调查；必要的仓库检查请现在完成。通常此时应在可见回复中写出完整开发方案（现状与依据、推荐设计、实施步骤、取舍和风险），并以 plan_ready 事件结束。只有缺少会改变方案的关键事实且无法安全作出假设时，才使用原生 request_user_input 提出具体问题。"
-				if sendErr := codex.Send(task.CodexThreadID, taskPlanPrompt(task, prompt), w.callbacks(taskID)); sendErr != nil {
+				prompt := "请完成方案讨论并给出方案。优先使用用户已提供的信息和合理、明确标注的假设，不要继续泛泛分析、只复述当前进度或承诺稍后调查；必要的仓库检查请现在完成。通常此时应在可见回复中写出完整开发方案（现状与依据、推荐设计、实施步骤、取舍和风险），并以 plan_ready 事件结束。只有缺少会改变方案的关键事实且无法安全作出假设时，才使用原生 request_user_input 工具提出具体问题。需要用户回答时，必须先调用该工具并暂停本轮；不得把问题或选项写入普通回复，也不得在等待回答前输出方案或 plan_ready。"
+				if sendErr := codex.Send(task.CodexThreadID, taskPlanPrompt(task, prompt), w.call(ctx, task, "automatic", "plan_continuation", "missing_workflow_event")); sendErr != nil {
 					w.conversationStreams.clearPlanTurn(taskID)
 					_ = w.repo.SetStatus(ctx, taskID, "codex_error")
 					_ = w.repo.AppendEvent(ctx, taskID, "error", "Codex 收到回答后未能继续完成方案："+sendErr.Error())
@@ -1413,8 +1430,8 @@ func (w *Workflow) handleTurn(taskID string, turn codex.TurnResult) {
 				return
 			}
 			if w.conversationStreams.beginPlanContinuation(taskID) {
-				prompt := "请继续当前 Plan 分析。仓库检查或代码阅读可能尚未完成；先完成必要调查并整理结论，不要因为已输出状态标记就结束。调查完成后，在普通可见回复中写出完整方案，包括现状与依据、推荐设计、实施步骤、取舍和风险，最后再输出 plan_ready 事件。"
-				if err = codex.Send(task.CodexThreadID, taskPlanPrompt(task, prompt), w.callbacks(taskID)); err != nil {
+				prompt := "请继续当前方案分析。仓库检查或代码阅读可能尚未完成；先完成必要调查并整理结论，不要因为已输出状态标记就结束。若发现必须由用户决定的问题，调用原生 request_user_input 工具并暂停；不要把问题写入普通回复，也不要在等待回答前输出方案或 plan_ready。没有待用户决定的问题时，在普通可见回复中写出完整方案，包括现状与依据、推荐设计、实施步骤、取舍和风险，最后再输出 plan_ready 事件。"
+				if err = codex.Send(task.CodexThreadID, taskPlanPrompt(task, prompt), w.call(ctx, task, "automatic", "plan_continuation", "empty_plan_body")); err != nil {
 					w.conversationStreams.clearPlanTurn(taskID)
 					_ = w.repo.SetStatus(ctx, taskID, "codex_error")
 					_ = w.repo.AppendEvent(ctx, taskID, "error", "Codex 未能继续完成方案分析："+err.Error())
@@ -1716,10 +1733,10 @@ func (w *Workflow) startApifoxRelease(ctx context.Context, task domain.Task, res
 		return err
 	}
 	task.Result = result
-	prompt := workflowPrompt(releaseApifoxPhase, "工作台自动发布指令：请使用 Apifox CLI 更新本次改动涉及的接口文档，并回读验证。\n\n需求：\n"+task.Description+"\n\n已审核方案：\n"+fmt.Sprint(result["approvedPlan"]))
+	prompt := workflowPrompt(releaseApifoxPhase, "工作台自动发布指令：请使用 Apifox 命令行工具更新本次改动涉及的接口文档，并回读验证。\n\n需求：\n"+task.Description+"\n\n已审核方案：\n"+fmt.Sprint(result["approvedPlan"]))
 	err := w.ensureStageSession(ctx, &task)
 	if err == nil {
-		err = codex.Send(task.CodexThreadID, prompt, w.apifoxReleaseCallbacks(task.ID))
+		err = codex.Send(task.CodexThreadID, prompt, w.observeCall(ctx, task, w.apifoxReleaseCallbacks(task.ID), "user", "approval", "release_apifox"))
 	}
 	if err != nil {
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -1785,7 +1802,7 @@ func (w *Workflow) executeConfiguredRelease(taskID string) {
 				task.Result = result
 				saveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				if err := w.startReleaseConflict(saveCtx, task, ""); err != nil {
+				if err := w.startReleaseConflict(withTrigger(saveCtx, "automatic", "workflow_advance", "release_conflict"), task, ""); err != nil {
 					retryCtx, cancelRetry := context.WithTimeout(context.Background(), 10*time.Second)
 					defer cancelRetry()
 					w.waitForReleaseConflict(retryCtx, task, err.Error())
