@@ -25,6 +25,7 @@ type assistantSession struct {
 }
 
 type assistantUpdate struct {
+	Step     *codex.Step             `json:"step,omitempty"`
 	Question *codex.UserInputRequest `json:"question,omitempty"`
 	Type     string                  `json:"type"`
 	Text     string                  `json:"text,omitempty"`
@@ -83,6 +84,7 @@ func assistantJSON(w http.ResponseWriter, r *http.Request) bool {
 func (c *Workflow) AssistantTurn(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Session string   `json:"session"`
+		TaskID  string   `json:"taskId"`
 		Message string   `json:"message"`
 		Images  []string `json:"images"`
 		codex.TurnOptions
@@ -92,6 +94,19 @@ func (c *Workflow) AssistantTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	if parsed, err := uuid.Parse(req.Session); err != nil || parsed.String() != req.Session || (strings.TrimSpace(req.Message) == "" && len(req.Images) == 0) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "请输入消息或添加图片")
+		return
+	}
+	if req.TaskID == "" {
+		writeError(w, 400, "missing_task", "请选择任务")
+		return
+	}
+	task, err := c.service.Get(r.Context(), req.TaskID)
+	if err != nil {
+		writeError(w, 404, "missing_task", "无法读取任务")
+		return
+	}
+	if info, err := os.Stat(task.RepositoryPath); err != nil || !info.IsDir() || !filepath.IsAbs(task.RepositoryPath) {
+		writeError(w, 400, "invalid_directory", "任务目录不可用")
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -121,6 +136,12 @@ func (c *Workflow) AssistantTurn(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "history_read", err.Error())
 		return
 	}
+	if entry.Thread != "" && (entry.TaskID != req.TaskID || entry.Cwd != task.RepositoryPath) {
+		session.mu.Unlock()
+		writeError(w, 409, "directory_changed", "任务或工作目录已变更，请新建对话")
+		return
+	}
+	entry.TaskID, entry.Cwd = req.TaskID, task.RepositoryPath
 	if len(req.Images) > 0 {
 		req.ImagePaths, err = saveMessageImages(filepath.Join(dir, req.Session), req.Session, req.Images)
 		if err != nil {
@@ -130,10 +151,7 @@ func (c *Workflow) AssistantTurn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if entry.Thread == "" {
-		cwd, err := filepath.Abs("..")
-		if err == nil {
-			entry.Thread, err = codex.Start(cwd, codex.Callbacks{})
-		}
+		entry.Thread, err = codex.Start(entry.Cwd, codex.Callbacks{})
 		if err != nil {
 			removeMessageImages(req.ImagePaths)
 			session.mu.Unlock()
@@ -188,6 +206,7 @@ func (c *Workflow) AssistantTurn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	callbacks := codex.Callbacks{
+		OnStep:         func(step codex.Step) { emit(assistantUpdate{Type: "step", Step: &step}) },
 		OnTurnStarted:  func() { emit(assistantUpdate{Type: "turn_started"}) },
 		OnMessageDelta: func(text string) { emit(assistantUpdate{Type: "delta", Text: text}) },
 		OnUserInput:    func(request codex.UserInputRequest) { emit(assistantUpdate{Type: "question", Question: &request}) },

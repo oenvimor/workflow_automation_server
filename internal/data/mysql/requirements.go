@@ -115,7 +115,7 @@ func (s *Store) ListRequirements(ctx context.Context, filter domain.RequirementF
 	// The list displays titles and metadata. Full text is read by the detail endpoint.
 	var rows []requirementRow
 	err := requirementQuery(query).Select("r.id, r.title, r.iteration_id, i.name AS iteration_name, r.source_url, r.ding_talk_url, r.ding_talk_project_url, r.priority, r.due_date, r.task_id, r.created_at, r.updated_at, t.phase AS task_phase, t.status AS task_status, t.archive_group_id AS task_archive_group_id, t.archived_at IS NOT NULL AS task_archived").
-		Order("CASE r.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, CASE WHEN r.task_id IS NULL THEN 1 ELSE 0 END, r.created_at ASC, r.id ASC").Limit(page.PageSize).Offset((page.Page - 1) * page.PageSize).Find(&rows).Error
+		Order("CASE WHEN r.task_id IS NULL THEN 0 ELSE 1 END, CASE r.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, r.created_at ASC, r.id ASC").Limit(page.PageSize).Offset((page.Page - 1) * page.PageSize).Find(&rows).Error
 	for _, row := range rows {
 		page.List = append(page.List, row.requirement())
 	}

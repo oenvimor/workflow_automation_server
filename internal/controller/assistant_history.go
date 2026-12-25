@@ -15,6 +15,8 @@ import (
 )
 
 type assistantHistory struct {
+	TaskID    string    `json:"taskId"`
+	Cwd       string    `json:"cwd,omitempty"`
 	ID        string    `json:"id"`
 	Title     string    `json:"title"`
 	UpdatedAt time.Time `json:"updatedAt"`
@@ -57,6 +59,11 @@ func saveAssistantHistory(dir string, entry assistantHistory) error {
 }
 
 func (c *Workflow) AssistantHistory(w http.ResponseWriter, r *http.Request) {
+	taskID := r.URL.Query().Get("taskId")
+	if taskID == "" {
+		writeError(w, 400, "missing_task", "请选择任务")
+		return
+	}
 	dir, err := assistantHistoryDir()
 	if err != nil {
 		writeError(w, 500, "history_directory", err.Error())
@@ -65,7 +72,7 @@ func (c *Workflow) AssistantHistory(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if id := r.URL.Query().Get("session"); id != "" {
 		entry, err := readAssistantHistory(dir, id)
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || (err == nil && entry.TaskID != taskID) {
 			http.NotFound(w, r)
 			return
 		}
@@ -100,7 +107,7 @@ func (c *Workflow) AssistantHistory(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			continue
 		}
-		if entry, err := readAssistantHistory(dir, id); err == nil {
+		if entry, err := readAssistantHistory(dir, id); err == nil && entry.TaskID == taskID {
 			entry.Thread = ""
 			entries = append(entries, entry)
 		}
